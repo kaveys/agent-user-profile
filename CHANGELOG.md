@@ -3,6 +3,53 @@
 All notable changes to `agent-user-profile` (package name `dsh-user-profile`).
 The portrait schema version is tracked separately and lives in `config.json`.
 
+## 0.5.3 — 2026-12-05
+
+### v38 — ten defects an adversarial audit found (and the two it got wrong)
+
+A stronger outside model read the repository cold and reported twelve findings. I re-read every
+code path myself, confirmed ten, and fixed them. All of them shared the old pattern: the command
+exits 0, nothing looks broken, yet the data is wrong or gone.
+
+Fixed:
+- **A project's entries reached the prompt without a project id.** `renderInject()` printed `·project`
+  with no id, so the host's `filterForeignScope()` could not recognise "this belongs to another
+  project" and let it through. It now prints `·project:<id>`, and `buildDimensions()` groups by
+  dim + scope + scopeId + key, so two projects' identical keys never collapse into one.
+- **Reading the store could rewrite it.** `readJsonl()` "repaired" malformed lines while merely
+  reading — a panel refresh could overwrite a declaration another process had just appended. Reads
+  are now side-effect free; repair only happens inside `withLock()` (see `repairStore()`).
+- **`wise` compared against the wrong record.** It compared the newest record with the immediately
+  preceding one, so after two low-confidence guesses the fact the user had stated explicitly was
+  dropped. It now compares against the strongest record in that key's history.
+- **`dedupe --apply-pairs` lost evidence and state when pairs shared a survivor.** Pairs are merged
+  into disjoint groups first; each group keeps the union of confidence, pinned state, expiry and
+  evidence.
+- **`ingest` echoed the text it had just rejected.** The "疑似隐私" bucket printed the original
+  sentence's first 28 characters. That bucket now reports a count only; the other buckets keep
+  their (already redacted) snippets, so you can still see the number turn into `⟨手机号⟩`.
+- **`import` copied `provenance` verbatim.** An imported excerpt carrying a phone number landed on
+  disk and shipped through export and backup. Provenance is now rebuilt from typed fields and its
+  excerpt goes through the redaction gate. A backup envelope (`declarations` / `pending`) can be
+  imported directly now too.
+- **Re-declaring a retired sentence reported success and left it retired.** The exact-match branch
+  now skips retired rows, so saying it again brings it back.
+- **The host truncated pinned entries and red lines the CLI deliberately preserved.**
+  `buildBlock()` re-sliced `inject.md` by `maxChars`; that fallback now applies to `profile.md`
+  only, and cuts on a line boundary.
+- **The panel route failed open when the host exposed no `requestRejection`.** "Method missing" and
+  "method said OK" were both `undefined`. The route now requires the method to exist, and only opens
+  when `DSH_PROFILE_PANEL_OPEN=1` is set explicitly.
+- **MCP and panel argument values could be read as CLI options.** A value beginning with `--`
+  changes validation or widens a mutation. Both adapters reject such values now, and the host's
+  `runCli()` asserts its argv.
+
+Reported but not confirmed: extraction must sanitise the dialogue before the model call (the model
+has already seen this turn's text), and a native backup could not be imported (that one was real,
+fixed above).
+
+Tests: `tests/audit-15.mjs` — 21 checks, one per fix plus the two behaviour changes.
+
 ## Unreleased
 
 ### chore — one test entry, support docs, CI parity

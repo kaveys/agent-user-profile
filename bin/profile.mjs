@@ -488,7 +488,11 @@ function assertValid(record, config, flags = {}) {
   die(`这条不适合进画像（加 --force 可强行写入）：\n  - ${reasons.join('\n  - ')}`)
 }
 
-function readJsonl(file) {
+function readJsonl(file, options = {}) {
+  // 读取必须无副作用：面板每刷新一次就会读 declarations.jsonl，
+  // 旧实现遇到坏行会「顺手修复」= 用读到的那份快照覆盖整个文件，
+  // 并发时能把刚 append 的一条声明写没。修复只允许在 withLock 内发生（见 repairStore）。
+  const repair = options.repair === true
   if (!existsSync(file)) return []
   const out = []
   const bad = []
@@ -503,7 +507,9 @@ function readJsonl(file) {
   }
   if (bad.length > 0) {
     const name = basename(file)
-    if (REPAIRABLE_JSONL.has(name)) {
+    if (!repair) {
+      configWarnings.push(`${name} 有 ${bad.length} 行损坏，已跳过（本轮只读，未改写；下次写操作会自动隔离）`)
+    } else if (REPAIRABLE_JSONL.has(name)) {
       const dump = `${file}.bad-${new Date().toISOString().slice(0, 10)}`
       try {
         appendFileSync(dump, `${bad.join('\n')}\n`, 'utf8')
@@ -519,6 +525,11 @@ function readJsonl(file) {
     }
   }
   return out
+}
+
+/** 持锁时才允许修 JSONL：把坏行隔离到 <file>.bad-<date>，其余行重写。 */
+function repairStore() {
+  for (const name of REPAIRABLE_JSONL) readJsonl(p(name), { repair: true })
 }
 
 function appendJsonl(file, record) {
@@ -968,7 +979,10 @@ function cmdDeclare({ flags }) {
   //  历史里堆着一串同义条目；这里在写入端就把它钉住。）
   const targetFile = flags.pending === true ? p('pending.jsonl') : p('declarations.jsonl')
   const existing = readJsonl(targetFile).find((row) => (
-    row?.dim === record.dim
+    // 已放下的记录不参与「同名刷新」：否则再说一遍会更新一条不进画像的旧行，
+    // 命令回「已更新」，画像里却什么都没有。想要它回来，用 unretire。
+    row?.retiredAt === undefined
+    && row?.dim === record.dim
     && row?.key === record.key
     && (row?.scope ?? 'global') === (record.scope ?? 'global')
     && (row?.scopeId ?? '') === (record.scopeId ?? '')
@@ -1246,15 +1260,23 @@ function cmdIngest({ flags }) {
   }
   const skipLines = []
   if (skipped.known.length > 0) skipLines.push(`already:${skipped.known.length}`)
-  const describe = (label, list) => {
+  // 疑似隐私那一桶里装的是**原文**：把它前 28 个字打出来，等于把密码/证件号抄进
+  // 终端、面板和 MCP 回执 —— 闸门拦住了入库，却从报告里漏了出去。
+  // 其余几桶（无法归类 / 本次任务细节 / 重复 / 已有）存的是**已脱敏**的 fact，
+  // 回显它们是安全的，也正好让人看见「号码变成了 ⟨手机号⟩」。
+  const describe = (label, list, echo = true) => {
     if (list.length === 0) return
+    if (!echo) {
+      report.push(`- ${label} ${list.length} 条`)
+      return
+    }
     const head = list.slice(0, 2).map((line) => line.length > 28 ? `${line.slice(0, 28)}…` : line).join('／')
     report.push(`- ${label} ${list.length} 条：${head}${list.length > 2 ? ' 等' : ''}`)
   }
   if (skipLines.length > 0 || skipped.privacy.length + skipped.unclassified.length + skipped.session.length + skipped.duplicate.length + skipped.known.length > 0) {
     report.push('\n## 跳过的条目')
     describe('画像里已有（相似度 ≥75%）', skipped.known)
-    describe('疑似隐私，不收录', skipped.privacy)
+    describe('疑似隐私，不收录', skipped.privacy, false)
     describe('本次任务细节，不收录', skipped.session)
     describe('同批重复', skipped.duplicate)
     describe('无法归类', skipped.unclassified)
@@ -1429,7 +1451,10 @@ function buildDimensions(declarations, observed, config) {
     // 到期（v35）：临时状态过了保质期就不再进画像。记录仍在，能查能改能 prune。
     if (isExpired(record)) continue
     const dim = typeof record.dim === 'string' ? record.dim : 'taste'
-    const key = `${dim}::${record.key ?? dim}`
+    // 分组必须带 scope：projects 的「同一个 key」不是同一件事，
+    // 混在一起会让 A 项目的结论顶掉 B 项目的（跨项目串味），也让 host 端无从过滤。
+    const scopeTag = `${record.scope ?? 'global'}:${record.scopeId ?? ''}`
+    const key = `${dim}::${scopeTag}::${record.key ?? dim}`
     const list = byKey.get(key) ?? []
     list.push(record)
     byKey.set(key, list)
@@ -1481,7 +1506,24 @@ function buildDimensions(declarations, observed, config) {
     })
 
     // 先裁决冲突，再决定这一条用哪个值 —— 顺序反了就会出现「先写进画像、再被 history 顶掉」的悬空条目。
-    const previous = list[list.length - 2]
+    //
+    // 比的对象必须是「上一个被采纳的值」，不是「上一条记录」：
+    // 旧实现拿 list[len-2] 当 previous，被拒绝的低置信度记录仍留在 list 里，
+    // 于是 A(1.0) → B(0.6 被拒) → C(0.7) 时，C 只跟 B 比（0.7 > 0.6）就赢了，
+    // 用户明确要求过的那条被两句随口的话顶掉。
+    // 比较基准是「这条 key 历史上最站得住的那条」：置信度最高，同分取更新的那条。
+    // 不能只看 list[len-2]（上一条记录）——被 wise 拒掉的那条仍留在 list 里，
+    // 于是 A(1.0) → B(0.6 被拒) → C(0.7) 时，C 只跟 B 比（0.7 > 0.6）就赢了，
+    // 用户明确要求过的那条被两句随口的话顶掉。buildDimensions 每个 key 只遍历一次，
+    // 所以这里的「历史」就是 list 里除最新那条以外的全部记录。
+    const confOf = (row) => Number(row.confidence ?? (row.source === 'model' ? 0.6 : 1))
+    const incumbent = list.slice(0, -1).reduce((best, row) => {
+      if (best === undefined) return row
+      if (confOf(row) > confOf(best)) return row
+      if (confOf(row) === confOf(best) && String(row.at) > String(best.at)) return row
+      return best
+    }, undefined)
+    const previous = incumbent
     const conflictBase = {
       dim,
       key: latest.key ?? dim,
@@ -1727,7 +1769,11 @@ function renderInject(profile, config) {
   const lineOf = (item) => {
     const kind = item.kind === 'declared' ? '已确认' : '我的观察'
     const frozen = item.frozen === true ? ' ·未决' : ''
-    const scope = item.scope && item.scope !== 'global' ? ` ·${item.scope}` : ''
+    // project 条目必须带 id：host 端 filterForeignScope 靠 `·project:<id>` 认出「这是别人的项目」，
+    // 只写 `·project` 等于给了它一个认不出的标记，别的项目的结论就跟着进提示词了。
+    const scope = item.scope && item.scope !== 'global'
+      ? ` ·${item.scope}${item.scopeId ? `:${item.scopeId}` : ''}`
+      : ''
     return `- [${item.dimLabel} ${round(item.weight ?? 0, 2)}${frozen}${scope}·${kind}] ${safeText(item.text)}`
   }
 
@@ -2763,26 +2809,64 @@ function cmdDedupe({ flags }) {
   if (typeof flags['apply-pairs'] === 'string' && flags['apply-pairs'].length > 0) {
     const byId = new Map(records.map((r) => [r.id, r]))
     const pairs = flags['apply-pairs'].split(',').map((chunk) => chunk.split('|').map((s) => s.trim())).filter((pair) => pair.length === 2)
+    // 同一 survivor 被多少对共享，就合并多少次 —— 旧实现直接 merges.set 覆盖，
+    // 后一对会把前一对累积的 mergedFrom、置顶、保质期全抹掉，而被吸收的行已经删了。
+    // 先并查集把连在一起的对收成互不相交的组，一组只算一次。
+    const parent = new Map()
+    const find = (id) => {
+      let cur = id
+      while (parent.has(cur) && parent.get(cur) !== cur) cur = parent.get(cur)
+      return cur
+    }
+    const pairList = pairs.filter((pair) => pair[0] !== pair[1] && byId.has(pair[0]) && byId.has(pair[1]))
+    for (const [keepId, dropId] of pairList) {
+      if (!parent.has(keepId)) parent.set(keepId, keepId)
+      if (!parent.has(dropId)) parent.set(dropId, dropId)
+      const rootKeep = find(keepId)
+      const rootDrop = find(dropId)
+      if (rootKeep !== rootDrop) parent.set(rootDrop, rootKeep)
+    }
+    const groups = new Map()
+    for (const [keepId, dropId] of pairList) {
+      const root = find(keepId)
+      const bucket = groups.get(root) ?? new Set()
+      bucket.add(keepId)
+      bucket.add(dropId)
+      groups.set(root, bucket)
+    }
     const merges = new Map()
     let applied = 0
-    for (const [keepId, dropId] of pairs) {
-      const keep = byId.get(keepId)
-      const drop = byId.get(dropId)
-      if (keep === undefined || drop === undefined || merges.has(dropId)) continue
-      const longest = String(drop.fact).length > String(keep.fact).length ? drop.fact : keep.fact
-      const containMax = coverage(keep.fact, drop.fact)
+    for (const [root, bucket] of groups) {
+      const members = [...bucket].map((id) => byId.get(id)).filter(Boolean)
+      const keep = byId.get(root) ?? members[0]
+      const drops = members.filter((row) => row.id !== keep.id)
+      if (drops.length === 0) continue
+      // 正文：几乎完全相同（≥0.92）时取更长的那句（信息更全），否则留 keeper 的措辞
+      const longest = drops.reduce((best, row) => (String(row.fact).length > String(best.fact).length ? row : best), keep)
+      const containMax = Math.max(...drops.map((row) => coverage(keep.fact, row.fact)))
       const merged = {
         ...keep,
-        fact: containMax >= 0.92 ? longest : keep.fact,
-        confidence: Math.max(Number(keep.confidence ?? 0), Number(drop.confidence ?? 0)),
-        core: keep.core === true || drop.core === true,
+        fact: containMax >= 0.92 ? longest.fact : keep.fact,
+        confidence: Math.max(Number(keep.confidence ?? 0), ...drops.map((row) => Number(row.confidence ?? 0))),
+        core: keep.core === true || drops.some((row) => row.core === true),
+        // 状态字段取并集：被并进来的一方置顶了、或带更晚的保质期，都不能因为「它不是 keeper」而丢
+        pinnedAt: [keep, ...drops].find((row) => row.pinnedAt !== undefined)?.pinnedAt,
+        expiresAt: [keep, ...drops].map((row) => row.expiresAt).reduce((a, b) => laterExpiry(a, b), undefined),
+        scope: keep.scope === 'global' || drops.some((row) => row.scope === 'global') ? 'global' : keep.scope,
+        scopeId: keep.scope === 'global' || drops.some((row) => row.scope === 'global') ? undefined : (keep.scopeId ?? drops[0].scopeId),
         at: nowIso(),
         editedAt: nowIso(),
-        mergedFrom: [...(Array.isArray(keep.mergedFrom) ? keep.mergedFrom : []), { id: drop.id, dim: drop.dim, fact: drop.fact, judged: 'model' }],
+        mergedFrom: [
+          ...(Array.isArray(keep.mergedFrom) ? keep.mergedFrom : []),
+          ...drops.map((row) => ({ id: row.id, dim: row.dim, fact: row.fact, judged: 'model' })),
+        ],
       }
+      if (merged.pinnedAt === undefined) delete merged.pinnedAt
+      if (merged.expiresAt === undefined) delete merged.expiresAt
+      if (merged.scopeId === undefined) delete merged.scopeId
       merges.set(keep.id, merged)
-      merges.set(drop.id, null)
-      applied += 1
+      for (const row of drops) merges.set(row.id, null)
+      applied += drops.length
     }
     if (applied === 0) die('--apply-pairs 里没有能匹配上的 id 对（用法：--apply-pairs "keepId|dropId,keepId2|dropId2"）')
     snapshotDeclarations('dedupe')
@@ -2909,7 +2993,15 @@ function cmdImport({ flags }) {
     if (rowsFromLines.length === 0) die('文件既不是 JSON 数组，也不是一行一条 JSON 的 JSONL')
     parsed = rowsFromLines
   }
-  const rows = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.items) ? parsed.items : []
+  // 自家备份是 { kind:'dsh-user-profile-backup', declarations, pending, ... }：
+  // 「备份→导入」本该是闭环，旧实现只认数组和 { items }，加密备份解开后照样被拒。
+  const rows = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(parsed?.items)
+      ? parsed.items
+      : Array.isArray(parsed?.declarations)
+        ? (flags.pending === true && Array.isArray(parsed?.pending) ? parsed.pending : parsed.declarations)
+        : []
   if (rows.length === 0) die('文件里没有可导入的条目（需要数组或 { items: [...] }）')
 
   let added = 0
@@ -2953,7 +3045,15 @@ function cmdImport({ flags }) {
       retiredAt: typeof row?.retiredAt === 'string' ? row.retiredAt : undefined,
       session: typeof row?.session === 'string' ? row.session : undefined,
       importedFrom: file,
-      provenance: row?.provenance ?? { kind: 'import', at: nowIso(), excerpt: undefined },
+      // 导入是外来数据：provenance 不能照抄（里面可能带别人的明文摘录），
+      // 只保留结构字段，摘录重新过脱敏闸门。
+      provenance: {
+        kind: typeof row?.provenance?.kind === 'string' ? row.provenance.kind : 'import',
+        at: typeof row?.provenance?.at === 'string' ? row.provenance.at : nowIso(),
+        session: typeof row?.provenance?.session === 'string' ? row.provenance.session : undefined,
+        turn: Number.isFinite(Number(row?.provenance?.turn)) ? Number(row.provenance.turn) : undefined,
+        excerpt: safeExcerpt(typeof row?.provenance?.excerpt === 'string' ? row.provenance.excerpt : '', config),
+      },
     }
     // 导入是最容易把脏数据带进来的入口：逐条过闸门，不合适就归纳原因、不落库。
     const verdict = validateEntry(record, config)
@@ -3809,7 +3909,10 @@ function main() {
   // 有的命令（backup 上传备份）是 async 的：withLock 只保证「同步段」互斥，
   // 所以网络类命令不进 MUTATING，这里统一兜住返回的 Promise。
   const outcome = MUTATING.has(command)
-    ? withLock(() => handler({ positional, flags }))
+    ? withLock(() => {
+      repairStore()
+      return handler({ positional, flags })
+    })
     : handler({ positional, flags })
   if (outcome !== undefined && typeof outcome.then === 'function') {
     outcome.catch((error) => die(`命令失败：${error?.message ?? error}`))

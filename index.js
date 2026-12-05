@@ -375,14 +375,22 @@ function worthExtracting(userText) {
   return !EPHEMERAL_TURN.test(text)
 }
 
-function buildBlock(md, portrait, cfg, personalizing = false) {
+function buildBlock(md, portrait, cfg, personalizing = false, budgeted = false) {
   const configured = Number.isFinite(cfg?.inject?.maxChars) ? cfg.inject.maxChars : DEFAULT_CONFIG.inject.maxChars
   // 0/负数 = 不设上限（v15 之后的约定）。这里绝不能把 0 当成「预算 0 字」，
   // 否则整份画像会被截成一行省略号——这个坑正是被「默认叠加：注入画像」用例抓到的。
   const limit = configured > 0 ? configured : 0
-  // inject.md 已按预算切好，一般不会触发截断；profile.md 兜底时才可能截。
+  // inject.md 已经按预算切过一遍（而且**故意**让钉住/红线超预算）。
+  // 这里再按字数硬切，就会把「无论如何都要出现」的那几条从中间切断或整段砍掉 ——
+  // 预算只该切一次，且该在 item 级切（renderInject 干的活）。
   const raw = typeof md === 'string' ? md : ''
-  const body = limit > 0 && raw.length > limit ? `${raw.slice(0, limit)}\n…（画像正文已按 maxChars 截断）` : raw
+  const cut = (text, max) => {
+    // 兜底路径（profile.md 原文）也要按行切，别把一句话切一半
+    const slice = text.slice(0, max)
+    const at = slice.lastIndexOf('\n')
+    return `${at > max * 0.5 ? slice.slice(0, at) : slice}\n…（画像正文已按 maxChars 截断）`
+  }
+  const body = !budgeted && limit > 0 && raw.length > limit ? cut(raw, limit) : raw
 
   const lines = ['<system-reminder>', MARKER, `【${POLICY_TITLE}】`, ...policyLines(personalizing), '']
 
@@ -573,8 +581,26 @@ const ACTION_ROUTE = '/user-profile/action'
   // 面板不能只读：用户想加一条、删一条、裁决一条待审候选时，不该被逼回命令行。
   // 这里只做「把面板表单翻译成 CLI 调用」这一件事，写入语义全部复用 CLI，
   // 保证面板和命令行产生完全一样的数据（同一套校验、同一份审计）。
-  function runCli(args, timeoutMs = 15000) {
+  /**
+ * 参数除了给 CLI，还会被面板与 MCP 拼出来。这里的值来自浏览器/外部调用方，
+ * 若原样穿透，一个以 `--` 开头的字符串会被 CLI 当成**另一个选项**，
+ * 从而改变校验、甚至把一次修改扩到别的字段上。入口统一挡掉。
+ */
+function assertArgv(args) {
+  for (const arg of args) {
+    if (typeof arg !== 'string') continue
+    if (arg.startsWith('--')) {
+      const error = new Error(`参数值不能以 -- 开头（会被当成选项）：${arg.slice(0, 40)}`)
+      error.code = 'ARGV_INJECTION'
+      throw error
+    }
+  }
+  return args
+}
+
+function runCli(args, timeoutMs = 15000) {
     try {
+      assertArgv(args)
       const out = execFileSync(process.execPath, [CLI_PATH, ...args], {
         encoding: 'utf8',
         timeout: timeoutMs,
@@ -1122,10 +1148,17 @@ const ACTION_ROUTE = '/user-profile/action'
   function existingContext() {
     const profile = readPortrait()
     if (profile === undefined || profile?.dimensions === undefined) return ''
+    // 提取是**后台模型调用**：这里把别的项目（scope=project）的条目也贴进去，
+    // 就等于让 A 项目的画像给 B 项目的提炼当上下文，抽出来的 key 还会沿用过去的。
+    const cfg = config()
+    const scopeNow = (typeof cfg.scope?.id === 'string' && cfg.scope.id.length > 0)
+      ? cfg.scope.id
+      : basename(process.cwd())
     const rows = []
     for (const [dim, section] of Object.entries(profile.dimensions)) {
       for (const item of section?.items ?? []) {
         if (typeof item?.key !== 'string' || typeof item?.text !== 'string') continue
+        if (item?.scope === 'project' && item?.scopeId !== scopeNow) continue
         rows.push(`- ${dim}/${item.key}：${item.text}`)
       }
     }
@@ -1592,7 +1625,7 @@ const ACTION_ROUTE = '/user-profile/action'
             usable = gated.text
           }
           if (!usable) log('no profile items, injecting policy only', portrait?.status)
-          portraitBlock = buildBlock(usable, portrait, cfg, personalizing)
+          portraitBlock = buildBlock(usable, portrait, cfg, personalizing, mdSource === 'inject.md')
           log('injected', usable ? mdSource : 'policy-only', `v${portrait?.revision}`)
         }
       }
@@ -1648,7 +1681,17 @@ const ACTION_ROUTE = '/user-profile/action'
          */
         const reject = (req, res) => {
           try {
-            const status = connection?.requestRejection?.(req)
+            // 宿主没提供鉴权方法 ≠ 鉴权通过。旧实现把「方法不存在」和「方法说没问题」
+            // 都当成同一个 undefined 放行，于是面板接口（画像正文 + 所有写操作）
+            // 对任何本机进程开放。这里先确认方法存在，再让它的返回值说话：
+            // 返回值 undefined = 放行，数字 = 用这个状态码拒绝。
+            if (typeof connection?.requestRejection !== 'function') {
+              if (process.env.DSH_PROFILE_PANEL_OPEN === '1') return false
+              res.statusCode = 503
+              res.end('panel disabled: host provides no request rejection; set DSH_PROFILE_PANEL_OPEN=1 to open it on this machine only')
+              return true
+            }
+            const status = connection.requestRejection(req)
             if (status === undefined) return false
             res.statusCode = status
             res.end()

@@ -26,7 +26,7 @@ import { createInterface } from 'node:readline'
 const HERE = dirname(fileURLToPath(import.meta.url))
 const CLI = join(HERE, '..', 'bin', 'profile.mjs')
 const HOME = process.env.DSH_USER_PROFILE_HOME || join(homedir(), '.dsh', 'user-profile')
-const SERVER_INFO = { name: 'agent-user-profile', version: '0.5.2' }
+const SERVER_INFO = { name: 'agent-user-profile', version: '0.5.3' }
 const PROTOCOL_FALLBACK = '2024-11-05'
 
 const log = (message) => process.stderr.write(`[user-profile-mcp] ${message}\n`)
@@ -226,7 +226,19 @@ function readDeclarations() {
   return out
 }
 
+/** MCP 的入参来自外部调用方：值以 -- 开头会被 CLI 当选项解析。 */
+function badArg(args) {
+  for (const [key, value] of Object.entries(args ?? {})) {
+    if (typeof value === 'string' && value.startsWith('--')) return key
+  }
+  return undefined
+}
+
 function callTool(name, args = {}) {
+  const injected = badArg(args)
+  if (injected !== undefined) {
+    return errText(`参数 ${injected} 的值不能以 -- 开头（会被 CLI 当成选项）`)
+  }
   const asText = (value) => (value === undefined ? [] : [String(value)])
 
   if (name === 'profile_get') {

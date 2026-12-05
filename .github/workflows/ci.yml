@@ -50,6 +50,7 @@ jobs:
           node --check tests/audit-12.mjs
           node --check tests/audit-13.mjs
           node --check tests/audit-14.mjs
+          node --check tests/audit-15.mjs
           node --check scripts/test-all.mjs
 
       - name: Unit tests (storage / conflicts / injection)
@@ -96,6 +97,9 @@ jobs:
 
       - name: Audit 14 — data survives dedupe/import/merge, docs match reality
         run: node tests/audit-14.mjs
+
+      - name: Audit 15 — ten defects from an adversarial audit
+        run: node tests/audit-15.mjs
 
       - name: Degraded host matrix
         run: node tests/compat.mjs
