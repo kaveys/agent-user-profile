@@ -1683,12 +1683,23 @@ function runCli(args, timeoutMs = 15000) {
           try {
             // 宿主没提供鉴权方法 ≠ 鉴权通过。旧实现把「方法不存在」和「方法说没问题」
             // 都当成同一个 undefined 放行，于是面板接口（画像正文 + 所有写操作）
-            // 对任何本机进程开放。这里先确认方法存在，再让它的返回值说话：
-            // 返回值 undefined = 放行，数字 = 用这个状态码拒绝。
+            // 对任何本机进程开放（含浏览器里任意网页发起的跨站请求）。
+            //
+            // 没有宿主闸门时的替代：自己造一道本机围栏 ——
+            //   Host 必须是回环地址（挡住 DNS rebinding 与外部反代）
+            //   Origin 若存在必须与 Host 同源（挡住 csrf）
+            //   Sec-Fetch-Site 不能是 cross-site（现代浏览器的显式声明）
             if (typeof connection?.requestRejection !== 'function') {
               if (process.env.DSH_PROFILE_PANEL_OPEN === '1') return false
-              res.statusCode = 503
-              res.end('panel disabled: host provides no request rejection; set DSH_PROFILE_PANEL_OPEN=1 to open it on this machine only')
+              const host = String(req?.headers?.host ?? '').toLowerCase()
+              const origin = String(req?.headers?.origin ?? '')
+              const site = String(req?.headers?.['sec-fetch-site'] ?? '').toLowerCase()
+              const loopback = /^(127\.0\.0\.1|\[::1\]|localhost)(:\d+)?$/.test(host)
+              const sameOrigin = origin === '' || (`//${host}` === origin.replace(/^https?:/, '') || origin === `http://${host}` || origin === `https://${host}`)
+              const crossSite = site === 'cross-site' || site === 'same-site'
+              if (loopback && sameOrigin && !crossSite) return false
+              res.statusCode = 403
+              res.end('panel rejected: loopback host and same-origin required (host exposes no request rejection)')
               return true
             }
             const status = connection.requestRejection(req)

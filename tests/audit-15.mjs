@@ -183,8 +183,11 @@ check('T7 再说一遍已放下的原句会回到画像（不是「已更新」�
 const hostSrc = readFileSync(join(HERE, 'index.js'), 'utf8')
 check('T8 host 不再二次按 maxChars 硬切（budgeted 分支存在）',
   hostSrc.includes('budgeted = false') && hostSrc.includes('!budgeted && limit > 0'))
-check('T9 面板路由默认 fail-closed（有显式开关才放行）',
-  hostSrc.includes('DSH_PROFILE_PANEL_OPEN') && hostSrc.includes('res.statusCode = 503'))
+check('T9 面板无宿主闸门时改走本机同源围栏（不是裸奔）',
+  hostSrc.includes('DSH_PROFILE_PANEL_OPEN')
+  && hostSrc.includes('sec-fetch-site')
+  && hostSrc.includes('panel rejected: loopback host and same-origin required')
+  && !/if \(status === undefined\) return false\n            \/\/ 旧实现/.test(hostSrc))
 
 // ------------------------------------------------------------------ T10 MCP 拒绝 -- 开头的值
 const mcpCall = async (args) => new Promise((resolve) => {
