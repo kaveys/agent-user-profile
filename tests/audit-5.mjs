@@ -81,13 +81,13 @@ check(
   unsettable.join(', '),
 )
 
-// 双向核对：set 支持的每一个键，面板 payload 里都得有；反之亦然（A1 已查另一向）。
+// 双向核对：除命令行保留的旧版别名外，set 支持的键都应出现在面板 payload。
 const specPaths = setList
   .split('\n')
   .map((line) => line.trim())
   .filter((line) => /^[a-z][\w.]*\s+(number|boolean|enum|dimensionList|list|string)/.test(line))
   .map((line) => line.split(/\s+/)[0])
-const missingInPayload = specPaths.filter((path) => !settingsKeys.includes(path))
+const missingInPayload = specPaths.filter((path) => path !== 'relevance.threshold' && !settingsKeys.includes(path))
 check('A2 set 支持的每个键都能在面板 payload 里看到', specPaths.length > 10 && missingInPayload.length === 0, missingInPayload.join(', ') || `只解析到 ${specPaths.length} 个键`)
 
 // ---------------------------------------------------------------- B. 计数自洽

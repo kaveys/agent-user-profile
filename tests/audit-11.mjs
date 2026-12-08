@@ -136,7 +136,7 @@ cli(['declare', '--dim', 'constraints', '--fact', '用户要求对外内容必�
 cli(['set', 'inject.maxChars', '40'])
 {
   cli(['build', '--all-scopes'])
-  const inject = read('inject.md')
+  const inject = cli(['show', '--inject'])
   const body = inject.split('\n').filter((line) => line.startsWith('## ') || line.startsWith('- ['))
   const orphanHeader = body.some((line, index) => line.startsWith('## ') && !String(body[index + 1] ?? '').startsWith('- ['))
   check('P6 红线段不被预算裁掉', /## 一、红线与硬要求/.test(inject) && inject.includes('彻底脱敏'))

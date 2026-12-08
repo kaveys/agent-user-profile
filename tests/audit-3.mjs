@@ -50,8 +50,8 @@ cli('init')
 
   // 预算收紧到只够红线
   cli('set', 'inject.maxChars', '260')
-  cli('build', '--all-scopes') // set 默认不重建（保留「从未生成」状态），预算要 build 才落到 inject.md
-  const tight = readFileSync(join(HOME, 'inject.md'), 'utf8')
+  cli('build', '--all-scopes')
+  const tight = cli('show', '--inject').stdout
   const tightLines = tight.split('\n').filter((l) => l.startsWith('- ['))
   const tightCore = tightLines.filter((l) => /约束与红线/.test(l)).length
   const tightOther = tightLines.length - tightCore

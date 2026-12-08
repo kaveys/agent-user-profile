@@ -31,7 +31,7 @@ import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'node:
 
 // 判定数学只有一份（lib/text.mjs）：CLI 与宿主插件共用，改一处不会漏另一处。
 import { normText, coverage, similarScore, mergeScore } from '../lib/text.mjs'
-import { decideCarried, floorFor } from '../lib/relevance.mjs'
+import { applyBudget, injectionEntry, selectInjection } from '../lib/relevance.mjs'
 
 const HOME = process.env.DSH_USER_PROFILE_HOME || join(homedir(), '.dsh', 'user-profile')
 const p = (...parts) => join(HOME, ...parts)
@@ -198,7 +198,6 @@ const DEFAULT_CONFIG = {
     priorityOnPersonalize: true,
     // 只带入和本轮相关的条目（流程第 5 步：记忆不自动扩散）；关掉则整份画像全带
     relevantOnly: true,
-    relevanceFloor: 0.12,
     announceSuppressed: true,
     maxAgeDays: 30,
     // 注入块尾部附一句「轮末可 declare --pending」，把自动蒸馏变成可审核的候选
@@ -930,7 +929,11 @@ function cmdDeclare({ flags }) {
     if (given < 0 || given > 1) die(`--confidence 应在 0 与 1 之间（收到 ${flags.confidence}）`)
   }
   const confidence = Number.isFinite(Number(flags.confidence)) ? Number(flags.confidence) : (source === 'user' ? 1 : 0.6)
-  const scopeKind = typeof flags.scope === 'string' && flags.scope.length > 0 ? flags.scope : 'global'
+  // 只给 --scope-id 不给 --scope 时，意图显然是把这条记进那个项目。
+  // 早前会静默落成 global：用户以为写进了项目，实际对所有项目生效，而且没有任何提示。
+  const scopeKind = typeof flags.scope === 'string' && flags.scope.length > 0
+    ? flags.scope
+    : (typeof flags['scope-id'] === 'string' && flags['scope-id'].length > 0 ? 'project' : 'global')
   // 高风险隐私一律拦截（流程第 1 步）：证件号 / 银行卡 / 密码 / 精确住址不打码入库，
   // 因为「记着他有身份证号」这件事本身就没有画像价值，留着只是风险。
   if (flags.force !== true) {
@@ -1023,6 +1026,13 @@ function cmdDeclare({ flags }) {
       // 已被「先放下」的条目不再当合并目标：否则新说的这句话会并进一条不进画像的记录里，
       // 结果是「我明明记了，画像里却没有」——比重复更难查。
       if (row.retiredAt !== undefined) return false
+      // 不同项目的条目是两件不同的事。实测：proj-A 的「用 pnpm」并进 proj-B 后，
+      // 记录挂在了 proj-A 名下、正文却是 proj-B 那句 —— 两个项目都被污染，且没法从画像里看出来。
+      // 只允许「一边是全局」这种继承关系合并，并且要求几乎一字不差（见下面的 limit）。
+      const rowScope = row.scope ?? 'global'
+      const recordScope = record.scope ?? 'global'
+      const sameScope = rowScope === recordScope && (row.scopeId ?? '') === (record.scopeId ?? '')
+      if (!sameScope && rowScope !== 'global' && recordScope !== 'global') return false
       // 同一个 key 下的不同说法属于「同名覆盖」，由 conflicts/history 记痕迹，
       // 不能被相似合并悄悄吞掉（否则「偏好深色 → 偏好浅色」会变成一条，还看不出改过）。
       if (row.dim === record.dim && (row.key ?? '') === (record.key ?? '')) return false
@@ -1031,7 +1041,8 @@ function cmdDeclare({ flags }) {
         return false
       }
       const sameDim = row.dim === record.dim
-      const limit = sameDim ? threshold : Math.max(0.8, threshold + 0.3)
+      const scopePenalty = sameScope ? 0 : 0.8
+      const limit = Math.max(scopePenalty, sameDim ? threshold : Math.max(0.8, threshold + 0.3))
       return mergeScore(row.fact, record.fact) >= limit
     })
     if (twin !== undefined) {
@@ -1676,6 +1687,15 @@ function flatten(profile, config) {
   return out.sort(rankItem)
 }
 
+function markdownLine(item, config) {
+  const tag = item.kind === 'declared' ? '已确认' : '我的观察'
+  const core = isCore(item, config) ? '核心 · ' : ''
+  const pin = item.pinned === true ? '置顶 · ' : ''
+  const frozen = item.frozen === true ? ' · 未决' : ''
+  const scope = item.scope && item.scope !== 'global' ? ` · ${item.scope}${item.scopeId ? `:${item.scopeId}` : ''}` : ''
+  return `- [${pin}${core}${tag} ${round(item.weight ?? 0, 2)}${frozen}${scope}] ${safeText(item.text)}`
+}
+
 function renderMarkdown(profile, config) {
   const lines = []
   lines.push(`# 用户画像 v${profile.revision}`)
@@ -1697,12 +1717,7 @@ function renderMarkdown(profile, config) {
     lines.push('')
     lines.push(`## ${section.label ?? dim}`)
     for (const item of items) {
-      const tag = item.kind === 'declared' ? '已确认' : '我的观察'
-      const core = isCore({ ...item, dim }, config) ? '核心 · ' : ''
-      const pin = item.pinned === true ? '置顶 · ' : ''
-      const frozen = item.frozen === true ? ' · 未决' : ''
-      const scope = item.scope && item.scope !== 'global' ? ` · ${item.scope}${item.scopeId ? `:${item.scopeId}` : ''}` : ''
-      lines.push(`- [${pin}${core}${tag} ${round(item.weight ?? 0, 2)}${frozen}${scope}] ${safeText(item.text)}`)
+      lines.push(markdownLine({ ...item, dim }, config))
     }
   }
   const openConflicts = (profile.conflicts ?? []).filter((c) => c.status !== 'resolved' && c.status !== 'merged')
@@ -1727,22 +1742,17 @@ function renderMarkdown(profile, config) {
   return `${lines.join('\n')}\n`
 }
 
-/**
- * 三段式注入文本（v7）：
- *   一、红线与硬要求 —— constraints 维度或显式 --core，任何时候都遵守，最优先分预算；
- *   二、个性化首选 —— taste / communication / habits / interests（可配），
- *      凡本轮涉及风格、口味、默认选择、文案、推荐、界面，这些就是**主要依据**；
- *   三、背景参考 —— 其余按权重排序，用来少问问题、选默认值。
- * 三段各有预算帽，条目涨到几百条时红线也不会被 maxChars 的硬截断砍掉。
- *
- * 为什么要把「个性化首选」单列一段：整块画像被当成「背景知识」时，模型只会「参考一下」；
- * 单列并在标题里写明「主要依据」，个性化需求才真的落到这些条目上。
- */
+function injectLine(item) {
+  const kind = item.kind === 'declared' ? '已确认' : '我的观察'
+  const frozen = item.frozen === true ? ' ·未决' : ''
+  const scope = item.scope && item.scope !== 'global'
+    ? ` ·${item.scope}${item.scopeId ? `:${item.scopeId}` : ''}`
+    : ''
+  return `- [${item.dimLabel} ${round(item.weight ?? 0, 2)}${frozen}${scope}·${kind}] ${safeText(item.text)}`
+}
+
+/** 按置顶、红线、个性化及背景参考的顺序生成注入候选。 */
 function renderInject(profile, config) {
-  // maxChars <= 0 表示不设上限：条目数量由「有效性闸门」把住，而不是靠截断。
-  const limit = Number.isFinite(config.inject?.maxChars) && config.inject.maxChars > 0
-    ? config.inject.maxChars
-    : 0
   // topK 只对「背景参考」段生效；0 = 不限（旧默认 8 会截掉背景段，等于悄悄少给信息）
   const restK = Number.isFinite(config.inject?.topK) && config.inject.topK > 0
     ? config.inject.topK
@@ -1766,80 +1776,23 @@ function renderInject(profile, config) {
   const rest = restK > 0 ? restAll.slice(0, restK) : restAll
   const restCutByK = restAll.length - rest.length
 
-  const lineOf = (item) => {
-    const kind = item.kind === 'declared' ? '已确认' : '我的观察'
-    const frozen = item.frozen === true ? ' ·未决' : ''
-    // project 条目必须带 id：host 端 filterForeignScope 靠 `·project:<id>` 认出「这是别人的项目」，
-    // 只写 `·project` 等于给了它一个认不出的标记，别的项目的结论就跟着进提示词了。
-    const scope = item.scope && item.scope !== 'global'
-      ? ` ·${item.scope}${item.scopeId ? `:${item.scopeId}` : ''}`
-      : ''
-    return `- [${item.dimLabel} ${round(item.weight ?? 0, 2)}${frozen}${scope}·${kind}] ${safeText(item.text)}`
-  }
-
-  // 「本次带入」按**实际写进正文**的条数算（最后回填），不能把被预算裁掉的也数进去。
-  // 这里只放「数据」：版本、时间、条数。使用规则（谁优先、什么时候当主要依据）
-  // 是插件内部规定，写在 index.js 的 PLUGIN_POLICY 里，不落进画像文件，
-  // 也不随画像被编辑/删除而改变。
-  const head = [
+  // 保留各项目的候选条目，宿主在确定项目和本轮相关性后才应用字符预算。
+  const body = [
     `# 用户画像 v${profile.revision}`,
-    `> 生成于 ${profile.builtAt} · 共 ${profile.stats?.items ?? all.length} 条，本次带入 0 条`,
+    `> 生成于 ${profile.builtAt} · 共 ${profile.stats?.items ?? all.length} 条，本次带入 ${pinned.length + redline.length + personalize.length + rest.length} 条`,
     '',
   ]
 
-  const body = [...head]
-  let used = head.join('\n').length
-  // 整段被预算挡掉的条数：不写空标题，但要在末尾说明 —— 否则用户只看到画像变短，不知道是被裁了
-  let hidden = 0
-
-  /**
-   * 逐段写正文。
-   *
-   * 旧实现给红线 40%、给个性化 75% —— 结果红线（规定里最优先的那一段）反而先被裁，
-   * 而个性化段不受 topK 约束、可以一路挤到 75%，跟「红线 > 个性化」正好相反。
-   * 现在三段共用一个绝对预算，先写的先占：红线永远优先，个性化次之，背景参考最后。
-   * limit === 0 时不裁任何东西。
-   */
-  // mandatory：红线与置顶这两段不许被预算裁掉 —— 它们存在的理由就是「无论如何都要出现」。
-  // 另外：一条都没放下时不再写标题（预算紧张时会留下只有标题的空段，读起来像画像坏了）。
-  const pushSection = (title, items, noteWhenCut, mandatory = false) => {
-    if (items.length === 0) return
-    const lines = []
-    let cut = 0
-    for (const item of items) {
-      const line = lineOf(item)
-      if (!mandatory && limit > 0 && used + line.length + 1 > limit) {
-        cut += 1
-        continue
-      }
-      lines.push(line)
-      used += line.length + 1
-    }
-    if (lines.length === 0) {
-      hidden += cut
-      return
-    }
-    body.push(title)
-    used += title.length + 1
-    for (const line of lines) body.push(line)
-    if (cut > 0 && noteWhenCut !== undefined) body.push(noteWhenCut(cut))
-    body.push('')
+  const pushSection = (title, items) => {
+    if (items.length > 0) body.push(title, ...items.map(injectLine), '')
   }
-
-  pushSection('## 零、钉住（每轮必带）', pinned, (cut) =>
-    `（置顶条目还有 ${cut} 条超出预算没放下：调大 inject.maxChars，或把 inject.maxChars 设为 0）`, true)
-  pushSection('## 一、红线与硬要求', redline, (cut) =>
-    `（红线还有 ${cut} 条超出预算没放下：调大 inject.maxChars，或把 inject.maxChars 设为 0）`, true)
-  pushSection('## 二、个性化首选', personalize, (cut) =>
-    `（个性化条目还有 ${cut} 条超出预算没放下：调大 inject.maxChars，或把 inject.maxChars 设为 0）`)
-  pushSection('## 三、背景参考', rest, (cut) =>
-    `（背景参考还有 ${cut} 条超出预算没放下：调大 inject.maxChars，或把 inject.maxChars 设为 0）`)
+  pushSection('## 零、钉住（每轮必带）', pinned)
+  pushSection('## 一、红线与硬要求', redline)
+  pushSection('## 二、个性化首选', personalize)
+  pushSection('## 三、背景参考', rest)
 
   if (restCutByK > 0) {
     body.push(`（另有 ${restCutByK} 条背景参考被 inject.topK=${restK} 限制在外；设 0 可全部带入）`)
-  }
-  if (hidden > 0) {
-    body.push(`（另有 ${hidden} 条未带入：调大 inject.maxChars，或把 inject.maxChars 设为 0）`)
   }
   if (faded.length > 0) {
     body.push(`（另有 ${faded.length} 条长期没再提起、已淡化，未带入；profile show --dim <维度> 仍可查看）`)
@@ -1847,9 +1800,6 @@ function renderInject(profile, config) {
   if (profile.stats.pending > 0) {
     body.push(`（有 ${profile.stats.pending} 条待审候选未进画像）`)
   }
-  // 回填真实条数：只有真的写进正文的才算「带入」
-  const written = body.filter((line) => line.startsWith('- [')).length
-  body[1] = body[1].replace('本次带入 0 条', `本次带入 ${written} 条`)
   return `${body.join('\n').trimEnd()}\n`
 }
 
@@ -1938,7 +1888,8 @@ function cmdShow({ flags }) {
   }
   if (flags.inject === true) {
     if (!existsSync(p('inject.md'))) die('还没有注入文本；先运行 build')
-    process.stdout.write(readFileSync(p('inject.md'), 'utf8'))
+    const text = applyBudget(readFileSync(p('inject.md'), 'utf8'), loadConfig().inject.maxChars)
+    process.stdout.write(text.endsWith('\n') ? text : text + '\n')
     return
   }
   if (!existsSync(p('profile.md'))) die('还没有画像；先运行 build')
@@ -1977,48 +1928,63 @@ function cmdShow({ flags }) {
 function cmdExplain({ positional, flags }) {
   const config = loadConfig()
   const scope = activeScope(flags, config)
-  const declarations = readJsonl(p('declarations.jsonl')).filter((record) => inScope(record, scope))
-  // 判定只有一份：与宿主注入共用 lib/relevance.mjs 的 decideCarried。
-  const items = declarations.map((record) => ({
-    id: record.id,
-    dim: record.dim,
-    dimLabel: labelOf(record.dim, config),
-    text: record.fact,
-    weight: Number(record.confidence ?? 0.5),
-    core: record.core === true,
-    // 核心条目在注入里落在红线段，两者都是「永远带入」。
-    redline: record.core === true || config.inject.coreDimensions.includes(record.dim),
-    partition: partitionOf(record.dim),
-  }))
-  const verdict = decideCarried(items, positional.join(' '), { minKeep: config.inject?.minKeep })
-  const filledSet = new Set(verdict.filled)
-  const carried = items
-    .filter((item) => verdict.carried.includes(item))
-    .sort((a, b) => (b.weight - a.weight) || String(a.text).localeCompare(String(b.text)))
-  const dropped = verdict.dropped
+  const profile = readJson(p('profile.json'), undefined)
+  const inject = existsSync(p('inject.md')) ? readFileSync(p('inject.md'), 'utf8') : ''
+  const legacy = inject.trim() === ''
+  const md = legacy && existsSync(p('profile.md')) ? readFileSync(p('profile.md'), 'utf8') : inject
+  const query = typeof flags.text === 'string' ? flags.text : positional.join(' ')
+  // 数据不足（status=insufficient）时产生物照样存在，宿主也会把里面的条目注进去；
+  // 早前这里按 status 把 md 置空，结果 explain 报「0 条」，提示词里却明明有内容。
+  const selection = selectInjection(md, scope.includeAll ? undefined : scope.id, query, {
+    ...config.inject, legacy,
+  })
 
-  const why = (item) => {
-    if (item.core) return '核心条目，永远带入'
-    if (item.redline) return '红线维度，永远带入'
-    if (filledSet.has(item)) return '保底带入（字面不相关，按权重补足）'
-    return '命中本轮片段'
-  }
-  const lines = ['# 本次会带入的条目（' + carried.length + '/' + items.length + '）', '']
-  for (const item of carried.slice(0, 40)) {
-    const mark = item.core ? '·核心' : item.redline ? '·红线' : ''
-    lines.push('- [' + item.dimLabel + ' ' + item.weight.toFixed(2) + mark + '] ' + why(item) + ' :: ' + item.text)
-  }
-  if (dropped.length > 0) {
-    lines.push('', '# 被相关性挡掉的条目（' + dropped.length + '）', '')
-    for (const item of dropped.slice(0, 20)) {
-      lines.push('- [' + item.dimLabel + ' ' + item.weight.toFixed(2) + '] 未命中本轮片段 :: ' + item.text)
+  // 去留依据是注入行。用同次 build 的 profile.json 找回 JSON 客户端使用的 id 和维度。
+  const metadata = new Map()
+  for (const [dim, section] of Object.entries(profile?.dimensions ?? {})) {
+    for (const item of section.items ?? []) {
+      const dimLabel = section.label ?? dim
+      const line = legacy ? markdownLine({ ...item, dim }, config) : injectLine({ ...item, dimLabel })
+      const key = JSON.stringify([item.pinned === true && !legacy, line])
+      if (!metadata.has(key)) metadata.set(key, [])
+      metadata.get(key).push({ ...item, dim, dimLabel })
     }
   }
-  lines.push('', '> 判定：核心/红线永远带入；其余本轮命中任一片段即带入，不足 ' + floorFor(items.length, config.inject?.minKeep) + ' 条时按权重补足。挡掉不等于删除。')
+  const carried = []
+  const filled = []
+  const dropped = []
+  const lines = [`# 本次会带入的条目（${selection.carried.size}/${selection.entries.length}）`, '']
+  for (const row of selection.entries) {
+    const entry = injectionEntry(row)
+    const snapshot = metadata.get(JSON.stringify([entry.pinned && !legacy, entry.line]))?.shift()
+    const dimLabel = snapshot?.dimLabel ?? entry.dimLabel
+    const dim = snapshot?.dim ?? config.dimensions.find((id) => labelOf(id, config) === dimLabel) ?? dimLabel
+    const pinned = entry.pinned || snapshot?.pinned === true
+    const kept = selection.carried.has(row)
+    const verdict = selection.foreign.has(row) ? '挡掉(项目不是当前)'
+      : selection.unrelated.has(row) ? '挡掉(本轮没命中)'
+      : !kept ? '挡掉(超出预算)'
+      : pinned ? '钉住' : entry.redline ? '红线' : '带入'
+    const item = {
+      id: snapshot?.id ?? null,
+      dim, dimLabel, text: entry.text,
+      weight: snapshot?.weight ?? entry.weight,
+      core: snapshot?.core === true,
+      redline: entry.redline || (pinned && snapshot !== undefined && isCore(snapshot, config)),
+      partition: partitionOf(dim),
+      pinned, verdict, line: entry.line,
+    }
+    if (kept) carried.push(item)
+    else dropped.push(item)
+    const byFloor = selection.filled.has(row)
+    if (byFloor) filled.push(item)
+    lines.push(`- ${verdict} | [${dimLabel} ${item.weight.toFixed(2)}] ${entry.text}${byFloor ? '（保底带入）' : ''}`)
+  }
   if (flags.json === true) {
-    process.stdout.write(JSON.stringify({ carried, filled: verdict.filled, dropped, floor: verdict.floor, minKeep: config.inject?.minKeep ?? null }, null, 2) + '\n')
+    process.stdout.write(JSON.stringify({ carried, filled, dropped, floor: selection.floor, minKeep: config.inject?.minKeep ?? null }, null, 2) + '\n')
     return
   }
+  lines.push('', `> 保底目标 ${selection.floor} 条。挡掉不等于删除。`)
   process.stdout.write(lines.join('\n') + '\n')
 }
 
@@ -2254,7 +2220,7 @@ function cmdPanel() {
         personalizeDimensions: [...(config.inject.personalizeDimensions ?? DEFAULT_CONFIG.inject.personalizeDimensions)],
         priorityOnPersonalize: config.inject.priorityOnPersonalize !== false,
         relevantOnly: config.inject.relevantOnly !== false,
-      relevanceFloor: Number(config.inject?.relevanceFloor ?? 0.12),
+        relevanceFloor: Number(config.inject?.relevanceFloor ?? 0.12),
         distillHint: config.inject.distillHint !== false,
         announceSuppressed: config.inject.announceSuppressed !== false,
       },
@@ -3311,6 +3277,8 @@ function cmdStatus({ flags }) {
 }
 
 // 允许从命令行/面板写入的配置项；不在表里的一律拒绝（否则拼错的键会悄悄写进 config）
+const LEGACY_RELEVANCE_NOTE = '旧版兼容项（legacy），不再影响条目选择'
+
 const SET_SPEC = {
   enabled: { type: 'boolean', note: '默认叠加总开关' },
   'inject.mode': { type: 'enum', values: ['always', 'on-request'], note: 'always=每次任务都叠加；on-request=只在被要求时' },
@@ -3320,7 +3288,8 @@ const SET_SPEC = {
   'inject.personalizeDimensions': { type: 'dimensionList', note: '个性化需求时的主要依据' },
   'inject.priorityOnPersonalize': { type: 'boolean', note: '个性化轮是否以画像为主要依据' },
   'inject.relevantOnly': { type: 'boolean', note: '只带入和本轮相关的条目（红线永远带入）' },
-  'inject.relevanceFloor': { type: 'number', min: 0, max: 1, note: '相关性门槛：低于这个比例算与本轮无关（默认 0.12）' },
+  'inject.relevanceFloor': { type: 'number', min: 0, max: 1, note: LEGACY_RELEVANCE_NOTE },
+  'relevance.threshold': { type: 'number', min: 0, max: 1, note: LEGACY_RELEVANCE_NOTE },
   'inject.announceSuppressed': { type: 'boolean', note: '喊停时是否在结果里声明' },
   'inject.distillHint': { type: 'boolean', note: '注入块尾部是否附轮末候选提示' },
   'conflicts.strategy': { type: 'enum', values: ['newest', 'freeze', 'wise'], note: 'newest=新值覆盖；freeze=谁都不选边；wise=先比置信度（默认）' },
@@ -3454,12 +3423,14 @@ function cmdSet({ positional, flags }) {
   }
   node[path[path.length - 1]] = value
   saveConfig(config)
+  const legacyNote = SET_SPEC[dotted].note === LEGACY_RELEVANCE_NOTE ? `；${LEGACY_RELEVANCE_NOTE}` : ''
   if (flags.rebuild === true) {
     rebuildQuietly()
-    process.stdout.write(`已更新 ${dotted} = ${JSON.stringify(value)}（画像已刷新）\n`)
+    process.stdout.write(`已更新 ${dotted} = ${JSON.stringify(value)}（画像已刷新${legacyNote}）\n`)
     return
   }
-  process.stdout.write(`已更新 ${dotted} = ${JSON.stringify(value)}（下次生成画像/下一轮对话时生效；想立刻应用加 --rebuild）\n`)
+  const note = legacyNote === '' ? '下次生成画像/下一轮对话时生效；想立刻应用加 --rebuild' : LEGACY_RELEVANCE_NOTE
+  process.stdout.write(`已更新 ${dotted} = ${JSON.stringify(value)}（${note}）\n`)
 }
 
 function cmdReset({ flags }) {
@@ -3813,7 +3784,7 @@ async function cmdBackup({ flags }) {
 
 const COMMAND_HELP = {
   init: ['准备数据目录（幂等）', 'init'],
-  declare: ['记一条结论（最常用）', 'declare --dim <维度> --fact "<一句话>" [--key <键>] [--core] [--ttl 30d] [--expires 2026-12-31] [--pending] [--scope project --scope-id <id>] [--session <id>] [--turn <n>] [--excerpt "<原话>"]'],
+  declare: ['记一条结论（最常用）', 'declare --dim <维度> --fact "<一句话>" [--key <键>] [--core] [--ttl 30d] [--expires 2026-12-31] [--pending] [--scope project --scope-id <id>（只给 --scope-id 也算项目）] [--session <id>] [--turn <n>] [--excerpt "<原话>"]'],
   observe: ['记一轮行为信号（通常由插件自动调用）', 'observe [--tools a,b] [--turns 1]'],
   build: ['把记录重算成画像（写 profile.json / profile.md / inject.md）', 'build [--all-scopes] [--scope-id <id>]'],
   show: ['在终端看画像；--inject 看真实注入块', 'show [--json] [--inject] [--dim <维度>] [--with-keys]'],

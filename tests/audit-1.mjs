@@ -93,6 +93,22 @@ const cfgOf = (home) => readJson(home, 'config.json')
   ok('set 未知键被拒（不写垃圾进 config）', !('nope' in (cfg.inject ?? {})), `code=${r.code}`)
 }
 
+// ---------------------------------------------------------------- 旧版相关性配置仍可读写
+{
+  const home = fresh()
+  const config = cfgOf(home)
+  ok('新配置不写入旧版相关性门槛', config.relevance?.threshold === undefined && config.inject.relevanceFloor === undefined)
+  for (const key of ['relevance.threshold', 'inject.relevanceFloor']) {
+    const result = run(home, ['set', key, '0.5'])
+    ok(`${key} 仍可设置，并说明不影响选择`, result.code === 0 && /legacy.*不再影响条目选择/.test(result.out))
+  }
+  const list = run(home, ['set', 'list'])
+  ok('旧值可读取，帮助说明其为兼容项', cfgOf(home).relevance.threshold === 0.5 && cfgOf(home).inject.relevanceFloor === 0.5
+    && /relevance\.threshold[^\n]*\n[^\n]*legacy/.test(list.out))
+  writeFileSync(join(home, 'config.json'), JSON.stringify({ ...cfgOf(home), schemaVersion: 6 }), 'utf8')
+  ok('build 迁移旧配置时保留兼容项', run(home, ['build', '--all-scopes']).code === 0 && cfgOf(home).relevance.threshold === 0.5)
+}
+
 // ---------------------------------------------------------------- 5. edit 到不存在的维度
 {
   const home = fresh()

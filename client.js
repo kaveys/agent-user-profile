@@ -483,7 +483,7 @@ window.__ModuleLoader__.load({
         nothing
           ? h(Section, { title: '画像还是空的' },
             h('div', { style: styles.note },
-              '还没有可以依据的条目。三种方式让它长起来：在「条目」页手动记一条；聊几轮后由插件自动提炼（低置信的先进「待审」）；或在「备份与重置」里导入历史备份。'))
+              '去「条目」页，在「一句话记下来」表单记一条。也可以聊几轮，等插件自动提炼，或在「备份与重置」里导入历史备份。'))
           : null,
         data.health === undefined || data.health === null
           ? null
@@ -581,6 +581,36 @@ window.__ModuleLoader__.load({
       const [armed, setArmed] = React.useState('')
       const [bulkArmed, setBulkArmed] = React.useState(false)
       const [dedupeArmed, setDedupeArmed] = React.useState(false)
+      const [fact, setFact] = React.useState('')
+      const [newDim, setNewDim] = React.useState('taste')
+      const [newKey, setNewKey] = React.useState('')
+      const [weight, setWeight] = React.useState('0.80')
+      const [saveError, setSaveError] = React.useState('')
+      const dim = dimensions.some((option) => option.id === newDim) ? newDim : dimensions[0]?.id ?? ''
+
+      const declare = async (event) => {
+        event.preventDefault()
+        if (busy || fact.trim() === '' || dim === '') return
+        setSaveError('')
+        const key = newKey.trim()
+        const result = await run({
+          action: 'declare',
+          fact: fact.trim(),
+          dim,
+          ...(key === '' ? {} : { key }),
+          confidence: weight === '' ? 0.8 : Number(weight),
+        }, { silent: true })
+        if (result.ok === false) {
+          setSaveError(result.error)
+          return
+        }
+        setFact('')
+        setNewKey('')
+        setWeight('0.80')
+        setQuery('')
+        setDimFilter('')
+        notify(result.output ?? '已保存')
+      }
 
       const needle = query.trim().toLowerCase()
       const shown = items
@@ -597,6 +627,37 @@ window.__ModuleLoader__.load({
       const dangerouslyArmed = (id) => armed === id
 
       return h('div', { style: styles.wrap },
+        h('form', { style: styles.card, onSubmit: declare },
+          h('div', { style: styles.formRow },
+            h('input', {
+              style: { ...styles.input, flex: '1 1 220px' },
+              placeholder: '一句话记下来', 'aria-label': '一句话记下来',
+              value: fact, onChange: (event) => setFact(event.target.value), required: true, disabled: busy,
+            }),
+            h('select', {
+              style: styles.select, 'aria-label': '维度', value: dim,
+              onChange: (event) => setNewDim(event.target.value), disabled: busy,
+            }, dimensions.map((option) => h('option', { key: option.id, value: option.id }, option.label))),
+            h('button', {
+              type: 'submit', style: { ...styles.button, ...styles.buttonPrimary },
+              disabled: busy || fact.trim() === '' || dim === '',
+            }, '保存')),
+          h('details', { style: { ...styles.meta, marginTop: '6px' } },
+            h('summary', null, '高级'),
+            h('div', { style: { ...styles.formRow, marginTop: '6px' } },
+              h('input', {
+                style: styles.input, placeholder: 'key（可留空）', 'aria-label': 'key（可留空）',
+                value: newKey, onChange: (event) => setNewKey(event.target.value), disabled: busy,
+              }),
+              h('label', { style: styles.formRow }, '权重',
+                h('input', {
+                  style: { ...styles.input, width: '64px' },
+                  type: 'number', min: '0.40', max: '1.00', step: '0.01',
+                  value: weight, onChange: (event) => setWeight(event.target.value), disabled: busy,
+                })))),
+          saveError === '' ? null : h('div', {
+            role: 'alert', style: { ...styles.notice, color: T.error, marginTop: '6px' },
+          }, saveError)),
         h('div', { style: styles.toolbar },
           h('input', { style: { ...styles.input, flex: '1 1 220px' }, placeholder: '搜索内容 / key / 维度…', value: query, onChange: (event) => setQuery(event.target.value) }),
           h('select', { style: styles.select, value: dimFilter, onChange: (event) => setDimFilter(event.target.value) },
@@ -680,7 +741,7 @@ window.__ModuleLoader__.load({
           }, bulkArmed === true ? `确认删除 ${pickedIds.length} 条` : '批量删除'),
           h('button', { style: styles.button, onClick: () => setPicked({}) }, '取消选择')),
         shown.length === 0
-          ? h('div', { style: styles.empty }, items.length === 0 ? '画像还是空的：到「新增」表单记一条，或让插件在轮末自动提炼。' : '没有匹配的条目')
+          ? h('div', { style: styles.empty }, items.length === 0 ? '画像还是空的，可以用上方「一句话记下来」表单记一条。' : '没有匹配的条目')
           : h('table', { style: styles.table },
             h('thead', null, h('tr', null,
               h('th', { style: styles.th },
@@ -904,7 +965,6 @@ window.__ModuleLoader__.load({
       ] },
       { group: '更新与隐私', fields: [
         { path: 'inject.relevantOnly', label: '只带入和本轮相关的条目', type: 'bool', hint: '关掉则每次把整份画像都带进来（红线永远带入）' },
-        { path: 'inject.relevanceFloor', label: '相关性门槛', type: 'number', hint: '0–1，默认 0.12：低于这个比例算与本轮无关；红线与核心条目不受影响' },
         { path: 'build.autoBuild', label: '画像随对话自动更新', type: 'bool', hint: '关掉后只在点「立即更新」时重算' },
         { path: 'capture.turnText', label: '允许读取对话正文来提炼', type: 'bool', hint: '正文只进模型、不落盘；关掉就只能靠你自己说过的内容' },
         { path: 'redaction.mode', label: '敏感信息处理', type: 'select', options: ['preset', 'patterns', 'unknown'], optionLabels: ['自动抹掉手机号·邮箱·证件号·密钥（preset）', '只用自定义规则（patterns）', '先别动（unknown）'] },
@@ -1235,8 +1295,9 @@ window.__ModuleLoader__.load({
           await load(true)
           return result ?? { ok: true }
         } catch (error) {
-          setNotice(`失败：${String(error?.message ?? error)}`)
-          return { ok: false }
+          const message = String(error?.message ?? error)
+          if (options?.silent !== true) setNotice(`失败：${message}`)
+          return { ok: false, error: message }
         } finally {
           setActing(false)
         }

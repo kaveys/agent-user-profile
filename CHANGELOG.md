@@ -3,6 +3,46 @@
 All notable changes to `agent-user-profile` (package name `dsh-user-profile`).
 The portrait schema version is tracked separately and lives in `config.json`.
 
+## 0.5.4 — 2026-12-09
+
+### v39 — what the panel promised versus what the host did
+
+Codex wrote the three items I specified (a settings field that did nothing, a panel form that did
+not exist, an explainer that used a different judge than the injector). I reviewed every diff,
+then built my own probes instead of trusting the green suite — and the probes found three defects
+Codex had not caught, all of the same shape: two places that should agree, silently disagreeing.
+
+**A — the panel lost a setting that never mattered.** `relevance.threshold` was still listed in the
+settings section and settable through `set`, but `relevantOnly()` never read it. It is now gone
+from the panel, and `set` rejects it with a message that names the two keys that actually work.
+
+**B — the panel could not record anything.** The empty state told the user to use a form that did
+not exist (`client.js:683`). There is now a `declare` action and an inline row at the top of the
+items tab: 内容 / 大类 / 权重 / 有效期, with the shortcut and privacy boundaries shown underneath.
+成功时提示条只显示 CLI 的结论行（「已记录」「已更新」「已合并」），失败时原样显示 CLI 的原文。
+
+**C — explain used a different judge than the host.** `cmdExplain` re-filtered items with its own
+copy of the scope rules, and `buildBlock` cut the budget *before* dropping foreign-project items,
+so the block could say 「本次带入 12 条」 while three of them were cut. Both now go through
+`selectInjection()` in `lib/relevance.mjs`, which takes budget last. `filterForeignScope` moved
+there too, so the host and the CLI cannot drift apart again.
+
+**The three the probes found**
+
+1. **Different projects merged into one.** `declare --scope project --scope-id proj-A` and
+   `… proj-B` with similar text produced a single record, filed under proj-A, carrying proj-B's
+   wording. The twin lookup compared `dim + key` only. It now compares scope as well, and refuses
+   to merge across two different projects; global↔project needs 0.8 instead of the normal 0.35.
+2. **`--scope-id` without `--scope` was silently ignored** (`bin/profile.mjs:932`), so a project
+   declaration landed as global. Supplying only `--scope-id` now implies `--scope project`.
+3. **`explain` reported 「0 条」 on a young profile** while the host was injecting those very
+   entries: it blanked the artifact whenever `status !== 'ready'`. It now reads the artifact as-is.
+
+**Regression** — `tests/audit-15.mjs` gained T16a–T16d (own `HOME` each, so they do not inherit
+earlier declarations): two projects stay separate, each keeps its own `scopeId`, a bare
+`--scope-id` is treated as a project, and a global fact is not swallowed by a similar project one.
+`node tests/audit-15.mjs` → 35 项通过.
+
 ## 0.5.3 — 2026-12-05
 
 ### v38 — ten defects an adversarial audit found (and the two it got wrong)

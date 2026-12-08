@@ -19,7 +19,9 @@ import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { homedir, tmpdir } from 'node:os'
 
-import { relevantOnly } from './lib/relevance.mjs'
+import { applyBudget, selectInjection } from './lib/relevance.mjs'
+
+export { filterForeignScope } from './lib/relevance.mjs'
 
 export const name = 'dsh-user-profile'
 export const inject = []
@@ -205,8 +207,7 @@ const parseConfig = (text) => {
 }
 
 const parseProfile = (text) => JSON.parse(text)
-// 注入正文优先用 build 预渲染的 inject.md（已做「核心必进 + 其余 topK」两段式预算），
-// 缺失时退回 profile.md（老版本产物，由 buildBlock 兜底截断）。
+// 注入正文优先用 build 预渲染的 inject.md，缺失时退回旧版的 profile.md。
 /**
  * 注意：路径必须每次调用时再算。
  * 旧写法把 p('inject.md') 放在 cached(...) 的参数里，模块加载那一刻就把 DSH_USER_PROFILE_HOME
@@ -237,27 +238,6 @@ function cachedText(file) {
   }
   return reader()
 }
-/**
- * 丢掉「别的项目」的条目（v37）。
- * 注入块里项目条目长这样：- [已确认 1 · project:proj-A] 这个仓库用 pnpm 管依赖
- * 只保留当前项目的与全局的（没有 project: 标记的即全局/无作用域）。
- * inject.md 仍用 build --all-scopes 生成（面板要看全部），过滤发生在注入这一步。
- */
-export function filterForeignScope(md, currentScopeId) {
-  const lines = String(md).split('\n')
-  const kept = []
-  let dropped = 0
-  for (const line of lines) {
-    const marker = /·\s*project:([^\]\s]+)/.exec(line)
-    if (marker !== null && marker[1] !== currentScopeId) {
-      dropped += 1
-      continue
-    }
-    kept.push(line)
-  }
-  return { text: dropped === 0 ? md : kept.join('\n'), dropped }
-}
-
 const readInjectMd = () => cachedText(p('inject.md'))
 const readPortraitMd = () => cachedText(p('profile.md'))
 const readConfig = () => cachedJson(p('config.json'), parseConfig)
@@ -375,22 +355,8 @@ function worthExtracting(userText) {
   return !EPHEMERAL_TURN.test(text)
 }
 
-function buildBlock(md, portrait, cfg, personalizing = false, budgeted = false) {
-  const configured = Number.isFinite(cfg?.inject?.maxChars) ? cfg.inject.maxChars : DEFAULT_CONFIG.inject.maxChars
-  // 0/负数 = 不设上限（v15 之后的约定）。这里绝不能把 0 当成「预算 0 字」，
-  // 否则整份画像会被截成一行省略号——这个坑正是被「默认叠加：注入画像」用例抓到的。
-  const limit = configured > 0 ? configured : 0
-  // inject.md 已经按预算切过一遍（而且**故意**让钉住/红线超预算）。
-  // 这里再按字数硬切，就会把「无论如何都要出现」的那几条从中间切断或整段砍掉 ——
-  // 预算只该切一次，且该在 item 级切（renderInject 干的活）。
-  const raw = typeof md === 'string' ? md : ''
-  const cut = (text, max) => {
-    // 兜底路径（profile.md 原文）也要按行切，别把一句话切一半
-    const slice = text.slice(0, max)
-    const at = slice.lastIndexOf('\n')
-    return `${at > max * 0.5 ? slice.slice(0, at) : slice}\n…（画像正文已按 maxChars 截断）`
-  }
-  const body = !budgeted && limit > 0 && raw.length > limit ? cut(raw, limit) : raw
+function buildBlock(md, portrait, cfg, personalizing, legacy) {
+  const body = legacy ? applyBudget(md, cfg.inject?.maxChars, true) : md
 
   const lines = ['<system-reminder>', MARKER, `【${POLICY_TITLE}】`, ...policyLines(personalizing), '']
 
@@ -586,31 +552,32 @@ const ACTION_ROUTE = '/user-profile/action'
  * 若原样穿透，一个以 `--` 开头的字符串会被 CLI 当成**另一个选项**，
  * 从而改变校验、甚至把一次修改扩到别的字段上。入口统一挡掉。
  */
+// 每个选项用 [选项名, ...值] 表示，只有代码里的选项名可以以 -- 开头。
 function assertArgv(args) {
   for (const arg of args) {
-    if (typeof arg !== 'string') continue
-    if (arg.startsWith('--')) {
-      const error = new Error(`参数值不能以 -- 开头（会被当成选项）：${arg.slice(0, 40)}`)
-      error.code = 'ARGV_INJECTION'
-      throw error
+    const values = Array.isArray(arg) ? arg.slice(1) : [arg]
+    for (const value of values) {
+      if (typeof value === 'string' && value.startsWith('--')) {
+        throw new Error(`参数值不能以 -- 开头（会被当成选项）：${value.slice(0, 40)}`)
+      }
     }
   }
-  return args
+  return args.flat()
 }
 
 function runCli(args, timeoutMs = 15000) {
     try {
-      assertArgv(args)
-      const out = execFileSync(process.execPath, [CLI_PATH, ...args], {
+      const out = execFileSync(process.execPath, [CLI_PATH, ...assertArgv(args)], {
         encoding: 'utf8',
         timeout: timeoutMs,
         env: process.env,
+        stdio: 'pipe',
         windowsHide: true,
       })
       return { ok: true, output: String(out ?? '').trim() }
     } catch (error) {
-      const detail = String(error?.stdout ?? '').trim() || String(error?.message ?? error)
-      return { ok: false, error: detail.slice(0, 500) }
+      const detail = String(error?.stderr ?? '').trimEnd() || String(error?.stdout ?? '').trimEnd()
+      return { ok: false, error: detail || String(error?.message ?? error) }
     }
   }
 
@@ -619,54 +586,62 @@ function runCli(args, timeoutMs = 15000) {
       const dim = typeof input.dim === 'string' && input.dim.length > 0 ? input.dim : 'taste'
       const fact = typeof input.fact === 'string' ? input.fact.trim() : ''
       if (fact.length === 0) return { ok: false, error: '内容不能为空' }
-      const args = ['declare', '--dim', dim, '--fact', fact]
-      if (typeof input.key === 'string' && input.key.length > 0) args.push('--key', input.key)
-      if (input.core === true) args.push('--core')
-      if (input.pending === true) args.push('--pending')
+      const args = ['declare', ['--dim', dim], ['--fact', fact]]
+      if (typeof input.confidence === 'number' || typeof input.confidence === 'string') args.push(['--confidence', String(input.confidence)])
+      if (typeof input.key === 'string' && input.key.length > 0) args.push(['--key', input.key])
+      if (input.core === true) args.push(['--core'])
+      if (input.pending === true) args.push(['--pending'])
       // v35 时效：临时状态可以带到期时间（"7d" 或 "2026-12-31"）
-      if (typeof input.ttl === 'string' && input.ttl.length > 0) args.push('--ttl', input.ttl)
-      if (typeof input.expires === 'string' && input.expires.length > 0) args.push('--expires', input.expires)
-      return runCli(args)
+      if (typeof input.ttl === 'string' && input.ttl.length > 0) args.push(['--ttl', input.ttl])
+      if (typeof input.expires === 'string' && input.expires.length > 0) args.push(['--expires', input.expires])
+      const result = runCli(args)
+      if (result.ok !== true) return result
+      // CLI 成功时会先打印整份 profile markdown；面板只需要那句结论，否则提示条里会滚出一整页。
+      const note = String(result.output ?? '').split('\n')
+        .map((line) => line.trim())
+        .filter((line) => /^已(记录|更新|合并)/.test(line))
+        .pop()
+      return { ok: true, output: note ?? '已保存' }
     },
     /** v35 到期清理：把过了保质期的临时状态归档掉（清理前自动留快照）。 */
     forgetExpired() {
-      return runCli(['forget', '--expired'])
+      return runCli(['forget', ['--expired']])
     },
     forget(input) {
       const args = ['forget']
       const ids = Array.isArray(input.ids) ? input.ids.join(',') : input.ids
-      if (input.all === true) args.push('--all')
+      if (input.all === true) args.push(['--all'])
       // v37：面板「批量删除」发的是 ids，原来只有 id/key/dim 分支 → 每次都报「缺少 id」，
       // 而前端又把失败当成成功提示，用户看到「已删除 N 条」但什么都没发生。
-      else if (typeof ids === 'string' && ids.length > 0) args.push('--ids', ids)
-      else if (typeof input.id === 'string' && input.id.length > 0) args.push('--id', input.id)
-      else if (typeof input.key === 'string' && input.key.length > 0) args.push('--key', input.key)
-      else if (typeof input.dim === 'string' && input.dim.length > 0) args.push('--dim', input.dim)
+      else if (typeof ids === 'string' && ids.length > 0) args.push(['--ids', ids])
+      else if (typeof input.id === 'string' && input.id.length > 0) args.push(['--id', input.id])
+      else if (typeof input.key === 'string' && input.key.length > 0) args.push(['--key', input.key])
+      else if (typeof input.dim === 'string' && input.dim.length > 0) args.push(['--dim', input.dim])
       else return { ok: false, error: '缺少 id / key / dim / all' }
-      if (input.pending === true) args.push('--pending')
+      if (input.pending === true) args.push(['--pending'])
       return runCli(args)
     },
     /** 软失效：条目退出画像但记录留着（面板「删除」旁边那个「先放下」）。 */
     retire(input) {
       const args = ['retire']
       const ids = Array.isArray(input.ids) ? input.ids.join(',') : input.ids
-      if (input.all === true) args.push('--all')
-      else if (typeof ids === 'string' && ids.length > 0) args.push('--ids', ids)
-      else if (typeof input.id === 'string' && input.id.length > 0) args.push('--id', input.id)
-      else if (typeof input.key === 'string' && input.key.length > 0) args.push('--key', input.key)
-      else if (typeof input.dim === 'string' && input.dim.length > 0) args.push('--dim', input.dim)
+      if (input.all === true) args.push(['--all'])
+      else if (typeof ids === 'string' && ids.length > 0) args.push(['--ids', ids])
+      else if (typeof input.id === 'string' && input.id.length > 0) args.push(['--id', input.id])
+      else if (typeof input.key === 'string' && input.key.length > 0) args.push(['--key', input.key])
+      else if (typeof input.dim === 'string' && input.dim.length > 0) args.push(['--dim', input.dim])
       else return { ok: false, error: '缺少 id / ids / key / dim / all' }
-      if (typeof input.reason === 'string' && input.reason.trim().length > 0) args.push('--reason', input.reason.trim())
+      if (typeof input.reason === 'string' && input.reason.trim().length > 0) args.push(['--reason', input.reason.trim()])
       return runCli(args)
     },
     unretire(input) {
       const args = ['unretire']
       const ids = Array.isArray(input.ids) ? input.ids.join(',') : input.ids
-      if (input.all === true) args.push('--all')
-      else if (typeof ids === 'string' && ids.length > 0) args.push('--ids', ids)
-      else if (typeof input.id === 'string' && input.id.length > 0) args.push('--id', input.id)
-      else if (typeof input.key === 'string' && input.key.length > 0) args.push('--key', input.key)
-      else if (typeof input.dim === 'string' && input.dim.length > 0) args.push('--dim', input.dim)
+      if (input.all === true) args.push(['--all'])
+      else if (typeof ids === 'string' && ids.length > 0) args.push(['--ids', ids])
+      else if (typeof input.id === 'string' && input.id.length > 0) args.push(['--id', input.id])
+      else if (typeof input.key === 'string' && input.key.length > 0) args.push(['--key', input.key])
+      else if (typeof input.dim === 'string' && input.dim.length > 0) args.push(['--dim', input.dim])
       else return { ok: false, error: '缺少 id / ids / key / dim / all' }
       return runCli(args)
     },
@@ -674,22 +649,22 @@ function runCli(args, timeoutMs = 15000) {
     pin(input) {
       const args = ['pin']
       const ids = Array.isArray(input.ids) ? input.ids.join(',') : input.ids
-      if (input.all === true) args.push('--all')
-      else if (typeof ids === 'string' && ids.length > 0) args.push('--ids', ids)
-      else if (typeof input.id === 'string' && input.id.length > 0) args.push('--id', input.id)
-      else if (typeof input.key === 'string' && input.key.length > 0) args.push('--key', input.key)
-      else if (typeof input.dim === 'string' && input.dim.length > 0) args.push('--dim', input.dim)
+      if (input.all === true) args.push(['--all'])
+      else if (typeof ids === 'string' && ids.length > 0) args.push(['--ids', ids])
+      else if (typeof input.id === 'string' && input.id.length > 0) args.push(['--id', input.id])
+      else if (typeof input.key === 'string' && input.key.length > 0) args.push(['--key', input.key])
+      else if (typeof input.dim === 'string' && input.dim.length > 0) args.push(['--dim', input.dim])
       else return { ok: false, error: '缺少 id / ids / key / dim / all' }
       return runCli(args)
     },
     unpin(input) {
       const args = ['unpin']
       const ids = Array.isArray(input.ids) ? input.ids.join(',') : input.ids
-      if (input.all === true) args.push('--all')
-      else if (typeof ids === 'string' && ids.length > 0) args.push('--ids', ids)
-      else if (typeof input.id === 'string' && input.id.length > 0) args.push('--id', input.id)
-      else if (typeof input.key === 'string' && input.key.length > 0) args.push('--key', input.key)
-      else if (typeof input.dim === 'string' && input.dim.length > 0) args.push('--dim', input.dim)
+      if (input.all === true) args.push(['--all'])
+      else if (typeof ids === 'string' && ids.length > 0) args.push(['--ids', ids])
+      else if (typeof input.id === 'string' && input.id.length > 0) args.push(['--id', input.id])
+      else if (typeof input.key === 'string' && input.key.length > 0) args.push(['--key', input.key])
+      else if (typeof input.dim === 'string' && input.dim.length > 0) args.push(['--dim', input.dim])
       else return { ok: false, error: '缺少 id / ids / key / dim / all' }
       return runCli(args)
     },
@@ -698,20 +673,20 @@ function runCli(args, timeoutMs = 15000) {
       const hasIds = typeof ids === 'string' && ids.length > 0
       if (!hasIds && (typeof input.id !== 'string' || input.id.length === 0)) return { ok: false, error: '缺少 id / ids' }
       // v37：批量「设为核心」走 --ids（只改状态）。CLI 侧早就支持，宿主没透传。
-      const args = ['edit', hasIds ? '--ids' : '--id', hasIds ? ids : input.id]
-      if (typeof input.fact === 'string' && input.fact.trim().length > 0) args.push('--fact', input.fact.trim())
-      if (typeof input.dim === 'string' && input.dim.length > 0) args.push('--dim', input.dim)
-      if (typeof input.key === 'string' && input.key.length > 0) args.push('--key', input.key)
+      const args = ['edit', [hasIds ? '--ids' : '--id', hasIds ? ids : input.id]]
+      if (typeof input.fact === 'string' && input.fact.trim().length > 0) args.push(['--fact', input.fact.trim()])
+      if (typeof input.dim === 'string' && input.dim.length > 0) args.push(['--dim', input.dim])
+      if (typeof input.key === 'string' && input.key.length > 0) args.push(['--key', input.key])
       const weight = Number.isFinite(Number(input.weight)) ? Number(input.weight) : input.confidence
-      if (Number.isFinite(Number(weight))) args.push('--weight', String(Number(weight)))
-      if (input.core === true) args.push('--core', 'true')
-      if (input.core === false) args.push('--core', 'false')
+      if (Number.isFinite(Number(weight))) args.push(['--weight', String(Number(weight))])
+      if (input.core === true) args.push(['--core', 'true'])
+      if (input.core === false) args.push(['--core', 'false'])
       return runCli(args)
     },
     review(input) {
       const args = ['review']
-      if (typeof input.accept === 'string' && input.accept.length > 0) args.push('--accept', input.accept)
-      else if (typeof input.reject === 'string' && input.reject.length > 0) args.push('--reject', input.reject)
+      if (typeof input.accept === 'string' && input.accept.length > 0) args.push(['--accept', input.accept])
+      else if (typeof input.reject === 'string' && input.reject.length > 0) args.push(['--reject', input.reject])
       else return { ok: false, error: '缺少 accept / reject' }
       return runCli(args)
     },
@@ -719,7 +694,7 @@ function runCli(args, timeoutMs = 15000) {
       const name = typeof input.name === 'string' ? input.name : ''
       // 只允许快照目录内的既有文件名：面板传来的字符串不能当路径用。
       if (!/^declarations-[\w.-]+\.jsonl$/.test(name)) return { ok: false, error: '快照名不合法' }
-      return runCli(['restore', '--name', name])
+      return runCli(['restore', ['--name', name]])
     },
     set(input) {
       if (typeof input.key !== 'string' || input.key.length === 0) return { ok: false, error: '缺少 key' }
@@ -739,40 +714,40 @@ function runCli(args, timeoutMs = 15000) {
     /** 体检：默认只报告，不动数据；带 quarantine 才把不合格条目隔离出库。 */
     validate(input) {
       const args = ['validate']
-      if (input?.pending === true) args.push('--pending')
-      if (input?.quarantine === true) args.push('--quarantine')
+      if (input?.pending === true) args.push(['--pending'])
+      if (input?.quarantine === true) args.push(['--quarantine'])
       return runCli(args)
     },
     /** 脱敏：默认只统计「有几条含敏感内容」，apply 才真写回（写回前自动留快照）。 */
     redact(input) {
-      return runCli(input?.apply === true ? ['redact', '--apply'] : ['redact'])
+      return runCli(input?.apply === true ? ['redact', ['--apply']] : ['redact'])
     },
     /** 备份：dry-run 只算体积 / out 本地导出 / upload 推 WebDAV / list 列远端。 */
     backup(input) {
       const mode = typeof input?.mode === 'string' ? input.mode : 'dry-run'
       if (mode === 'out') {
         if (typeof input.dir !== 'string' || input.dir.length === 0) return { ok: false, error: '缺少 dir' }
-        const args = ['backup', '--out', input.dir]
-        if (input.encrypt === true) args.push('--encrypt')
+        const args = ['backup', ['--out', input.dir]]
+        if (input.encrypt === true) args.push(['--encrypt'])
         return runCli(args)
       }
-      if (mode === 'list') return runCli(['backup', '--list'], 40000)
+      if (mode === 'list') return runCli(['backup', ['--list']], 40000)
       if (mode === 'upload') return runCli(['backup'], 60000)
-      return runCli(['backup', '--dry-run'], 40000)
+      return runCli(['backup', ['--dry-run']], 40000)
     },
     build() {
-      return runCli(['build', '--all-scopes'])
+      return runCli(['build', ['--all-scopes']])
     },
     /** 手动合并两条声明：自动去重只认字面相似度，语义相同的还得人来判。 */
     merge(input) {
       if (typeof input.keep !== 'string' || typeof input.drop !== 'string') return { ok: false, error: '缺少 keep / drop' }
-      return runCli(['merge', '--keep', input.keep, '--drop', input.drop])
+      return runCli(['merge', ['--keep', input.keep], ['--drop', input.drop]])
     },
     /** 主动合并相似条目（v25）：默认只预览，apply=true 才落库（会先留快照）。 */
     dedupe(input) {
       const args = ['dedupe']
-      if (input.apply === true) args.push('--apply')
-      if (Number.isFinite(Number(input.threshold))) args.push('--threshold', String(Number(input.threshold)))
+      if (input.apply === true) args.push(['--apply'])
+      if (Number.isFinite(Number(input.threshold))) args.push(['--threshold', String(Number(input.threshold))])
       return runCli(args, 30000)
     },
     /** 语义合并：字面抓不到的「换了说法」交给模型判，判完直接回灌（可撤销：快照）。 */
@@ -802,8 +777,8 @@ function runCli(args, timeoutMs = 15000) {
       const file = join(tmpdir(), `dsh-user-profile-ingest-${Date.now()}-${process.pid}.txt`)
       writeFileSync(file, text, 'utf8')
       try {
-        const args = ['ingest', '--file', file, '--source', source]
-        if (input.apply === true) args.push('--apply')
+        const args = ['ingest', ['--file', file], ['--source', source]]
+        if (input.apply === true) args.push(['--apply'])
         return runCli(args, 30000)
       } finally {
         try {
@@ -820,7 +795,7 @@ function runCli(args, timeoutMs = 15000) {
       const file = join(tmpdir(), `dsh-user-profile-import-${Date.now()}-${process.pid}.json`)
       writeFileSync(file, JSON.stringify({ items }), 'utf8')
       try {
-        return runCli(['import', '--file', file, ...(input.pending === true ? ['--pending'] : [])])
+        return runCli(['import', ['--file', file], ...(input.pending === true ? [['--pending']] : [])])
       } finally {
         try {
           unlinkSync(file)
@@ -833,11 +808,11 @@ function runCli(args, timeoutMs = 15000) {
       const out = typeof input.out === 'string' && input.out.length > 0
         ? input.out
         : join(homedir(), '.dsh', 'user-profile', 'export', String(Date.now()))
-      return runCli(['export', '--out', out])
+      return runCli(['export', ['--out', out]])
     },
     reset(input) {
       if (input.confirm !== true) return { ok: false, error: '重置会归档并清空画像数据，需要 confirm: true' }
-      return runCli(['reset', '--yes'])
+      return runCli(['reset', ['--yes']])
     },
     /** 设置页保存：一次提交多项，逐条 set 之后立刻 build，让画像和面板同步。 */
     settings(input) {
@@ -853,7 +828,7 @@ function runCli(args, timeoutMs = 15000) {
         const result = runCli(['set', key, value])
         if (result.ok === false) return { ok: false, error: `${key}：${result.error}` }
       }
-      const build = runCli(['build', '--all-scopes'])
+      const build = runCli(['build', ['--all-scopes']])
       return {
         ok: build.ok !== false,
         output: `已更新 ${keys.length} 项设置${build.output ? `\n${build.output}` : ''}`,
@@ -1601,31 +1576,20 @@ function runCli(args, timeoutMs = 15000) {
           if (personalizing) log('personalize turn → profile as primary basis')
           // 规定与数据分开：规定永远进，数据有多少带多少（没有就只带规定）。
           let usable = injectable(portrait, md) ? md : ''
-          // 相关性检索（流程第 5 步）：只把和本轮有关的条目带进来，记忆不自动扩散。
-          // v37：先按当前项目过滤，再做相关性闸门。
-          // 面板需要"全部项目"的总览，所以产物仍用 --all-scopes 生成；
-          // 但注入给模型的文本不能把别的项目的细节带上。
+          const legacy = mdSource === 'profile.md'
           if (usable) {
             const curScope = (typeof cfg.scope?.id === 'string' && cfg.scope.id.length > 0)
               ? cfg.scope.id
               : basename(process.cwd())
-            // 过滤是"锦上添花"，它出错绝不能让整轮注入消失（v37 第一版就是这么翻车的：
-            // basename 忘了导入，抛错被外层 catch 吞掉，画像静默不注入）。
-            try {
-              const filtered = filterForeignScope(usable, curScope)
-              if (filtered.dropped > 0) log('scope filter dropped', filtered.dropped, 'items', 'scope=' + curScope)
-              usable = filtered.text
-            } catch (error) {
-              log('scope filter failed, injecting unfiltered', error?.message)
-            }
-          }
-          if (usable && cfg.inject?.relevantOnly !== false) {
-            const gated = relevantOnly(usable, userText)
-            if (gated.dropped > 0) log('relevance gate dropped', gated.dropped, 'items')
-            usable = gated.text
+            const selected = selectInjection(usable, curScope, userText, {
+              ...cfg.inject, legacy, maxChars: legacy ? 0 : cfg.inject?.maxChars,
+            })
+            if (selected.foreign.size > 0) log('scope filter dropped', selected.foreign.size, 'items', 'scope=' + curScope)
+            if (selected.unrelated.size > 0) log('relevance gate dropped', selected.unrelated.size, 'items')
+            usable = selected.text
           }
           if (!usable) log('no profile items, injecting policy only', portrait?.status)
-          portraitBlock = buildBlock(usable, portrait, cfg, personalizing, mdSource === 'inject.md')
+          portraitBlock = buildBlock(usable, portrait, cfg, personalizing, legacy)
           log('injected', usable ? mdSource : 'policy-only', `v${portrait?.revision}`)
         }
       }

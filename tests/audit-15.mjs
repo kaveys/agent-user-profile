@@ -24,12 +24,15 @@
  *   T5  ingest 报告不回显被拒原文
  *   T6  import 不照抄 provenance.excerpt，自家备份信封可回灌
  *   T7  再说一遍已放下的原句会新建一条活跃记录
- *   T8  host 不再二次截断（静态断言）
+ *   T8  host 过滤项目与相关性后截断，explain 逐条一致，旧产物仍按原方式截断
  *   T9  面板路由默认 fail-closed（静态断言）
  *   T10 MCP 拒绝以 -- 开头的参数值
+ *   T11 面板通过真实 HTTP 新增一条声明，并原样返回 CLI 错误
  */
 import { execFileSync, spawn } from 'node:child_process'
-import { mkdtempSync, readFileSync, writeFileSync, existsSync, readdirSync, appendFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync, existsSync, readdirSync, appendFileSync, rmSync, unlinkSync } from 'node:fs'
+import { once } from 'node:events'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -179,10 +182,8 @@ const memeItems = Object.values(json('profile.json').dimensions).flatMap((sectio
 check('T7 再说一遍已放下的原句会回到画像（不是「已更新」却还是没有）', memeItems.length === 1,
   `items=${memeItems.length}`)
 
-// ------------------------------------------------------------------ T8/T9 静态断言
+// ------------------------------------------------------------------ T9 静态断言
 const hostSrc = readFileSync(join(HERE, 'index.js'), 'utf8')
-check('T8 host 不再二次按 maxChars 硬切（budgeted 分支存在）',
-  hostSrc.includes('budgeted = false') && hostSrc.includes('!budgeted && limit > 0'))
 check('T9 面板无宿主闸门时改走本机同源围栏（不是裸奔）',
   hostSrc.includes('DSH_PROFILE_PANEL_OPEN')
   && hostSrc.includes('sec-fetch-site')
@@ -217,6 +218,183 @@ const mcpCall = async (args) => new Promise((resolve) => {
 const mcpReply = await mcpCall()
 const mcpText = JSON.stringify(mcpReply ?? {})
 check('T10 MCP 拒绝以 -- 开头的参数值', /不能以 -- 开头/.test(mcpText), mcpText.slice(0, 160))
+
+// ------------------------------------------------------------------ T11 面板写操作及 T8 注入
+{
+  const home = mkdtempSync(join(tmpdir(), 'dsh-profile-a15-panel-'))
+  const savedHome = process.env.DSH_USER_PROFILE_HOME
+  const savedDiag = process.env.DSH_PROFILE_DIAG
+  const savedMinKeep = process.env.DSH_PROFILE_MIN_KEEP
+  process.env.DSH_USER_PROFILE_HOME = home
+  process.env.DSH_PROFILE_DIAG = '0'
+  delete process.env.DSH_PROFILE_MIN_KEEP
+  const testEnv = { ...process.env }
+  const run = (args) => execFileSync(process.execPath, [CLI, ...args], { encoding: 'utf8', env: testEnv, cwd: HERE, stdio: 'pipe' })
+  const routes = new Map()
+  const hooks = new Map()
+  const server = createServer((req, res) => {
+    const handler = routes.get(req.url)
+    if (handler) handler(req, res)
+    else { res.writeHead(404); res.end() }
+  })
+  try {
+    run(['init'])
+    const { apply, filterForeignScope } = await import('../index.js')
+    apply({
+      on: (topic, hook) => hooks.set(topic, hook),
+      inject(dependencies, callback) {
+        if (dependencies.includes('webServer')) callback({
+          effect: (register) => register(),
+          webServer: { register: ({ path, handler }) => routes.set(path, handler) },
+        }, { requestRejection: () => undefined })
+        else callback({})
+      },
+      loader: {},
+    }, {})
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const url = `http://127.0.0.1:${server.address().port}`
+    const getPanel = async () => (await fetch(url + '/user-profile/panel.json')).json()
+    const post = async (payload) => {
+      const response = await fetch(url + '/user-profile/action', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload),
+      })
+      return { status: response.status, body: await response.json() }
+    }
+    check('T11a 面板注册真实写路由，空库无条目', routes.has('/user-profile/action') && (await getPanel()).items.length === 0)
+    const fact = '早餐习惯喝拿铁'
+    const result = await post({ action: 'declare', dim: 'habits', fact, key: 'habits.coffee', confidence: 0.73 })
+    const records = readFileSync(join(home, 'declarations.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line))
+    check('T11b HTTP declare 恰好写入一条，含维度、键和权重', result.status === 200 && result.body.ok === true
+      && result.body.output.includes('已') && records.length === 1 && records[0].fact === fact
+      && records[0].dim === 'habits' && records[0].key === 'habits.coffee' && records[0].confidence === 0.73)
+    check('T11c 保存后立刻读取面板能看见新条目', (await getPanel()).items.some((item) => item.id === records[0].id))
+    const invalid = { action: 'declare', dim: 'missing-dim', fact }
+    const expected = cliFailWith(testEnv, ['declare', '--dim', invalid.dim, '--fact', fact]).text.trimEnd()
+    const error = await post(invalid)
+    check('T11d CLI 错误原样返回，失败不写入', error.body.ok === false && error.body.error === expected
+      && readFileSync(join(home, 'declarations.jsonl'), 'utf8').trim().split('\n').length === 1)
+
+    const pin = '周五核对发布清单'
+    const redline = '上传前必须脱敏'
+    const current = '界面采用深蓝主题'
+    const second = '界面按钮用方角'
+    const foreign = '界面采用红色'
+    const overBudget = '界面底栏展示天气'
+    const declare = (dim, text, confidence, ...flags) => run([
+      'declare', '--dim', dim, '--fact', text, '--confidence', String(confidence), '--no-merge', ...flags,
+    ])
+    run(['set', 'build.dedupe', 'false'])
+    run(['set', 'scope.id', 'proj A'])
+    declare('goals', pin, 0.8, '--key', 'goals.release')
+    run(['pin', '--key', 'goals.release'])
+    declare('constraints', redline, 0.8)
+    declare('taste', current, 0.9, '--scope', 'project')
+    declare('taste', second, 0.8, '--scope', 'project')
+    declare('taste', foreign, 1, '--scope', 'project', '--scope-id', 'proj B')
+    declare('taste', overBudget, 0.6, '--scope', 'project')
+
+    const query = '界面'
+    const injectFor = async (text) => {
+      const session = {}
+      const decision = { kind: 'continue', messages: [{ role: 'user', content: text }] }
+      const result = await hooks.get('agent/pre-step')({ agent: { session }, step: 1 }, async () => decision)
+      return result.messages.at(-1).content[0].text
+    }
+    const unbudgeted = await injectFor(query)
+    const limit = unbudgeted.indexOf(second) + second.length - unbudgeted.indexOf('# 用户画像')
+    run(['set', 'inject.maxChars', String(limit), '--rebuild'])
+    const candidates = readFileSync(join(home, 'inject.md'), 'utf8')
+    check('T8a build 保留超预算候选和外项目，等待宿主筛选', candidates.includes(foreign) && candidates.includes(overBudget))
+    const scoped = filterForeignScope([
+      '## 仅外项目',
+      '- [示例 1 ·project:proj B·已确认] 外项目记录',
+      '',
+      '## 当前项目',
+      '- [示例 1 ·project:proj A·已确认] 当前项目记录',
+      '- [示例 1·已确认] 正文中的 ·project:proj B 不是标签',
+    ].join('\n'), 'proj A')
+    check('T8a 外项目空段随条目丢弃，正文里的 project 字样不参与过滤',
+      scoped.dropped === 1 && scoped.text.startsWith('## 当前项目\n') && scoped.text.includes('当前项目记录')
+      && scoped.text.includes('正文中的 ·project:proj B'))
+    const injected = await injectFor(query)
+    const hostLines = injected.split('\n').filter((line) => line.startsWith('- ['))
+    check('T8b 先筛项目和相关性，完整保留当前项目、红线及置顶',
+      hostLines.length === 4 && [pin, redline, current, second].every((item) => hostLines.some((line) => line.endsWith(item)))
+      && !injected.includes(foreign) && !injected.includes(overBudget) && !injected.includes(fact)
+      && injected.includes('本次带入 4 条') && injected.includes('画像正文已按 maxChars 截断'), hostLines.join(' | '))
+    const explain = run(['explain', '--text', query])
+    const hasVerdict = (mark, text) => explain.split('\n').some((line) => line.startsWith(`- ${mark} |`) && line.endsWith(text))
+    check('T8c explain 区分项目、相关性、预算、置顶与红线',
+      hasVerdict('挡掉(项目不是当前)', foreign) && hasVerdict('挡掉(本轮没命中)', fact)
+      && hasVerdict('挡掉(超出预算)', overBudget) && hasVerdict('钉住', pin) && hasVerdict('红线', redline), explain)
+    const preview = JSON.parse(run(['explain', '--text', query, '--json']))
+    check('T8d explain 与宿主带入的完整条目一致', JSON.stringify(preview.carried.map((item) => item.line)) === JSON.stringify(hostLines))
+    run(['set', 'inject.maxChars', '40'])
+    const tiny = await injectFor(query)
+    check('T8e 字符预算小于置顶和红线时仍完整保留两者',
+      tiny.split('\n').filter((line) => line.startsWith('- [')).length === 2 && tiny.includes(pin) && tiny.includes(redline))
+
+    run(['set', 'inject.relevantOnly', 'false'])
+    unlinkSync(join(home, 'inject.md'))
+    const legacy = filterForeignScope(readFileSync(join(home, 'profile.md'), 'utf8'), 'proj A').text
+    const legacyLimit = [...legacy.matchAll(/^- \[/gm)][1].index + 8
+    run(['set', 'inject.maxChars', String(legacyLimit)])
+    const prefix = legacy.slice(0, legacy.slice(0, legacyLimit).lastIndexOf('\n'))
+    const fallback = await injectFor(query)
+    check('T8f 缺少 inject.md 时保留 profile.md 的旧版截断行为',
+      fallback.includes(`${prefix}\n…（画像正文已按 maxChars 截断）\n</system-reminder>`))
+  } finally {
+    if (server.listening) await new Promise((resolve) => server.close(resolve))
+    for (const [name, value] of Object.entries({
+      DSH_USER_PROFILE_HOME: savedHome, DSH_PROFILE_DIAG: savedDiag, DSH_PROFILE_MIN_KEEP: savedMinKeep,
+    })) {
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    }
+    rmSync(home, { recursive: true, force: true })
+  }
+}
+
+// ------------------------------------------------------------------ T16 不同项目的条目不许互相合并
+// 这一段用自己的一份数据目录：前面几段已经写了几十条声明，混在一起会掩盖「跨项目合并」这个点。
+{
+  const scopeHome = mkdtempSync(join(tmpdir(), 'dsh-profile-a15-scope-'))
+  const scopeEnv = { ...process.env, DSH_USER_PROFILE_HOME: scopeHome, DSH_PROFILE_DIAG: '0', DSH_PROFILE_DIR: '' }
+  const scopeCli = (args) => execFileSync(process.execPath, [CLI, ...args], { encoding: 'utf8', env: scopeEnv, cwd: HERE })
+  const scopeRows = () => readFileSync(join(scopeHome, 'declarations.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line))
+  try {
+    scopeCli(['init'])
+    scopeCli(['declare', '--dim', 'habits', '--fact', 'projA 用 pnpm 装依赖，不写 package-lock', '--scope', 'project', '--scope-id', 'proj-A'])
+    scopeCli(['declare', '--dim', 'habits', '--fact', 'projB 用 npm，项目里保留 package-lock.json', '--scope', 'project', '--scope-id', 'proj-B'])
+    {
+      const rows = scopeRows()
+      const pnpm = rows.find((row) => String(row.fact).includes('pnpm'))
+      const npm = rows.find((row) => /(^|[^p])npm/.test(String(row.fact)))
+      check('T16a 两个项目的相似条目各自成条（不会被合并成一条）', rows.length === 2 && pnpm !== undefined && npm !== undefined,
+        `rows=${rows.length}`)
+      check('T16b 合并不会让条目挂到别的项目名下',
+        pnpm?.scopeId === 'proj-A' && npm?.scopeId === 'proj-B',
+        `${pnpm?.scopeId ?? '-'} / ${npm?.scopeId ?? '-'}`)
+    }
+    scopeCli(['declare', '--dim', 'habits', '--fact', '只给 scope-id 的这条也算项目', '--scope-id', 'proj-C'])
+    {
+      const row = scopeRows().find((item) => String(item.fact).includes('只给 scope-id'))
+      check('T16c 只给 --scope-id 时按项目记录', row?.scope === 'project' && row?.scopeId === 'proj-C', `${row?.scope ?? '-'}:${row?.scopeId ?? '-'}`)
+    }
+    scopeCli(['declare', '--dim', 'goals', '--fact', '这条偏好两边都写了'])
+    scopeCli(['declare', '--dim', 'goals', '--fact', '这条偏好两边都写了', '--scope', 'project', '--scope-id', 'proj-C'])
+    {
+      const rows = scopeRows().filter((row) => String(row.fact).includes('两边都写了'))
+      const globalRow = rows.filter((row) => (row.scope ?? 'global') === 'global')
+      const projectRow = rows.filter((row) => row.scope === 'project')
+      check('T16d 全局条目不会被项目里的同句话吞掉', globalRow.length === 1 && projectRow.length === 1,
+        `global=${globalRow.length} project=${projectRow.length}`)
+    }
+  } finally {
+    rmSync(scopeHome, { recursive: true, force: true })
+  }
+}
 
 console.log('')
 if (failures.length === 0) {

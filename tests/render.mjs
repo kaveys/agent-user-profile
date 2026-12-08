@@ -104,9 +104,21 @@ check('payload 不再包含活跃/工具统计', panel.activity === undefined &&
 check('payload 统计只剩面向用户的键', !Object.prototype.hasOwnProperty.call(panel.stats ?? {}, 'avgSteps') && !Object.prototype.hasOwnProperty.call(panel.stats ?? {}, 'toolCalls'))
 check('payload 带恢复点列表', Array.isArray(panel.snapshots), `snapshots=${Array.isArray(panel.snapshots) ? panel.snapshots.length : 'missing'}`)
 
-const fetchStub = async (url) => {
+let panelData = panel
+const posted = []
+let actionError = ''
+const fetchStub = async (url, options) => {
   if (String(url).startsWith('/user-profile/panel.json')) {
-    return { ok: true, status: 200, json: async () => panel }
+    return { ok: true, status: 200, json: async () => panelData }
+  }
+  if (url === '/user-profile/action' && options?.method === 'POST') {
+    const payload = JSON.parse(options.body)
+    posted.push(payload)
+    if (actionError !== '') return { ok: true, status: 200, json: async () => ({ ok: false, error: actionError }) }
+    if (payload.action === 'declare') {
+      cli(['declare', '--fact', payload.fact, '--dim', payload.dim, '--key', payload.key, '--confidence', String(payload.confidence)])
+      panelData = JSON.parse(cli(['panel']))
+    }
   }
   return { ok: true, status: 200, json: async () => ({ ok: true, output: 'stub' }) }
 }
@@ -173,6 +185,16 @@ function textOf(node) {
   if (Array.isArray(node)) return node.map(textOf).join(' ')
   if (typeof node.type === 'function') return textOf(renderComponent(node.type, node.props))
   return (node.children ?? []).map(textOf).join(' ')
+}
+
+function findNode(node, predicate) {
+  if (node === null || typeof node !== 'object') return undefined
+  if (predicate(node)) return node
+  if (typeof node.type === 'function') return findNode(renderComponent(node.type, node.props), predicate)
+  for (const child of node.children ?? []) {
+    const found = findNode(child, predicate)
+    if (found !== undefined) return found
+  }
 }
 
 async function settle(Component, props) {
@@ -267,6 +289,48 @@ check('概览有画像健康度', /画像健康度/.test(seen['概览'] ?? ''), 
 check('备份页有宿主能力区', /宿主能力/.test(seen['备份与重置'] ?? ''), '宿主能力应出现在备份与重置')
 check('备份页有「从别的 AI 搬回来」入口', /从别的 AI 搬回来/.test(seen['备份与重置'] ?? '') && /先看看怎么归类/.test(seen['备份与重置'] ?? ''), '导入入口应出现在备份与重置')
 check('备份页有体检 / 脱敏 / 备份三组入口', /体检条目/.test(seen['备份与重置'] ?? '') && /脱敏/.test(seen['备份与重置'] ?? '') && /WebDAV/.test(seen['备份与重置'] ?? ''))
+
+check('设置页移除旧版相关性门槛', !seen['设置'].includes('相关性门槛'))
+const chooseTab = async (label) => {
+  const tree = await settle(section, {})
+  const button = findNode(tree, (node) => node.type === 'button' && textOf(node).trim().startsWith(label))
+  button.props.onClick()
+  return settle(section, {})
+}
+panelData = { ...panel, items: [] }
+const emptyOverview = await chooseTab('概览')
+check('空概览指向条目页表单', textOf(emptyOverview).includes('「一句话记下来」表单') && findNode(emptyOverview, (node) => node.type === 'form') === undefined)
+const emptyItems = await chooseTab('条目')
+const form = findNode(emptyItems, (node) => node.type === 'form')
+const control = (name) => findNode(form, (node) => node.props?.['aria-label'] === name)
+const weight = findNode(form, (node) => node.type === 'input' && node.props.type === 'number')
+check('空条目页渲染新增表单和高级字段', control('一句话记下来') !== undefined && control('维度')?.children.length === panel.dimensions.length
+  && textOf(form).includes('高级') && weight?.props.value === '0.80' && weight?.props.min === '0.40' && weight?.props.max === '1.00'
+  && textOf(emptyItems).includes('上方「一句话记下来」表单'))
+if (form !== undefined) {
+  const fact = '用户做饭时喜欢先准备好食材'
+  for (const [input, value] of [[control('一句话记下来'), fact], [control('维度'), 'habits'], [control('key（可留空）'), 'habits.prep'], [weight, '0.74']]) {
+    input.props.onChange({ target: { value } })
+  }
+  const searching = await settle(section, {})
+  findNode(searching, (node) => node.props?.placeholder?.startsWith('搜索内容')).props.onChange({ target: { value: '找不到这一条' } })
+  const submit = async () => {
+    const tree = await settle(section, {})
+    await findNode(tree, (node) => node.type === 'form').props.onSubmit({ preventDefault() {} })
+    return settle(section, {})
+  }
+  actionError = 'dsh-profile: 未知维度\n可用维度见设置'
+  const failed = await submit()
+  check('保存失败显示原始消息，保留输入', textOf(findNode(failed, (node) => node.props?.role === 'alert')) === actionError
+    && findNode(failed, (node) => node.props?.placeholder === '一句话记下来').props.value === fact)
+  actionError = ''
+  const refreshed = await submit()
+  const expected = { action: 'declare', fact, dim: 'habits', key: 'habits.prep', confidence: 0.74 }
+  check('提交新增表单发送 declare payload', JSON.stringify(posted.at(-1)) === JSON.stringify(expected))
+  check('保存后刷新并显示新条目，清空筛选与内容输入', textOf(refreshed).includes(fact)
+    && findNode(refreshed, (node) => node.props?.placeholder === '一句话记下来').props.value === ''
+    && findNode(refreshed, (node) => node.props?.placeholder?.startsWith('搜索内容')).props.value === '')
+}
 
 try { rmSync(home, { recursive: true, force: true }) } catch {}
 process.stdout.write(failures === 0 ? '\n渲染烟测全部通过\n' : `\n渲染烟测失败 ${failures} 项\n`)

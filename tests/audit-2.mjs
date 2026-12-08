@@ -172,8 +172,10 @@ const rjl = (home, rel) => {
   // v31 起红线（--core / constraints）是 mandatory、永不被预算裁，所以这里用非强制维度测截断
   for (let i = 0; i < 40; i += 1) run(home, ['declare', '--dim', 'taste', `--fact`, `偏好${i}${uniq[i]}${uniq[(i + 13) % 40]}`, '--confidence', '0.9'])
   run(home, ['set', 'inject.maxChars', '400', '--rebuild'])
-  const inject = readFileSync(join(home, 'inject.md'), 'utf8')
-  ok('超出预算的条目被截断且有提示', inject.length < 1600 && /还有|未带入|截断|其余/.test(inject), `${inject.length} 字符`)
+  const marker = '\n…（画像正文已按 maxChars 截断）\n'
+  const inject = run(home, ['show', '--inject'])
+  ok('超出预算的条目被截断且有提示', inject.code === 0 && inject.out.endsWith(marker)
+    && inject.out.length <= 400 + marker.length, `${inject.out.length} 字符`)
 }
 
 // 14. 导入不存在的文件
