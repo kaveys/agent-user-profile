@@ -33,7 +33,7 @@
  *   T19 v40.1 回归：行号/正文不被削/超长跳过/坏参数整批失败/--pending 计数/snooze 约束/面板去重
  */
 import { execFileSync, spawn } from 'node:child_process'
-import { mkdtempSync, readFileSync, writeFileSync, existsSync, readdirSync, appendFileSync, rmSync, unlinkSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, writeFileSync, readdirSync, appendFileSync, rmSync, unlinkSync } from 'node:fs'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -620,6 +620,37 @@ check('T10 MCP 拒绝以 -- 开头的参数值', /不能以 -- 开头/.test(mcpT
     process.env.DSH_USER_PROFILE_HOME = savedHome
     if (savedDiag === undefined) delete process.env.DSH_PROFILE_DIAG
     else process.env.DSH_PROFILE_DIAG = savedDiag
+    try { rmSync(home, { recursive: true, force: true }) } catch {}
+  }
+}
+
+// ---- T21 锁：活着的持有者不能被抢，死的才接手（v40.3） ----
+{
+  const home = mkdtempSync(join(tmpdir(), 'dsh-profile-a15-lock-'))
+  const savedHome = process.env.DSH_USER_PROFILE_HOME
+  process.env.DSH_USER_PROFILE_HOME = home
+  const testEnv = { ...process.env, DSH_USER_PROFILE_LOCK_TRIES: '2' }
+  const run = (args) => execFileSync(process.execPath, [CLI, ...args], { encoding: 'utf8', env: testEnv, cwd: HERE, stdio: 'pipe' })
+  try {
+    run(['init'])
+    const lockFile = join(home, '.lock')
+    // 活着的持有者：pid 用本进程（一定在），时间戳做成 2 分钟前 —— 老实现会抢锁
+    writeFileSync(lockFile, `${Date.now() - 120000}|other-holder|${process.pid}`)
+    let blocked = null
+    try {
+      run(['declare', '--dim', 'habits', '--fact', '锁测试乙', '--key', 'habits.lock-b'])
+    } catch (error) {
+      blocked = String(error.stderr ?? error.message)
+    }
+    check('T21a 活着的持有者 + 超 60 秒也不抢锁', blocked !== null && /正持有锁/.test(blocked), blocked?.slice(0, 120))
+    unlinkSync(lockFile)
+
+    // 死 pid：999999 不会存在，应判定陈旧并接手
+    writeFileSync(lockFile, `${Date.now() - 120000}|dead-holder|999999`)
+    const took = run(['declare', '--dim', 'habits', '--fact', '锁测试甲', '--key', 'habits.lock-a'])
+    check('T21b 持有者进程已消失才接手陈旧锁', /已记录/.test(took) && existsSync(lockFile) === false, String(took).slice(-40))
+  } finally {
+    process.env.DSH_USER_PROFILE_HOME = savedHome
     try { rmSync(home, { recursive: true, force: true }) } catch {}
   }
 }

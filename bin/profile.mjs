@@ -356,14 +356,41 @@ function writeFileAtomic(file, text) {
  * 只追加（declare / observe）不需要锁——O_APPEND 本身就是原子的；
  * 但「读全量 → 改几条 → 整表写回」一旦并发就会互相覆盖，那才是丢数据的根源。
  */
-function withLock(fn, { tries = 200, waitMs = 50 } = {}) {
+// 锁文件内容：`<毫秒时间戳>|<持有者 token>|<pid>`。
+// 只有「超过 60 秒且那个 pid 确实不在了」才算陈旧锁 —— 一个 100 秒的大批量导入
+// 不该被别的进程抢走锁，那会让两个写者同时改 declarations.jsonl。
+function lockPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    // EPERM 说明进程在，只是不归我们管；ESRCH 才是真的没了。
+    return error?.code === 'EPERM'
+  }
+}
+
+function parseLock(raw) {
+  const [stampText, token, pidText] = String(raw).trim().split('|')
+  const stamp = Number(stampText)
+  const pid = Number(pidText)
+  return {
+    stamp: Number.isFinite(stamp) ? stamp : 0,
+    token: typeof token === 'string' ? token : '',
+    pid: Number.isFinite(pid) ? pid : 0,
+  }
+}
+
+function withLock(fn, { tries = Number(process.env.DSH_PROFILE_LOCK_TRIES ?? 200), waitMs = 50 } = {}) {
   ensureDirs()
   const lock = p('.lock')
+  const token = `${process.pid}-${Math.random().toString(16).slice(2, 10)}`
   const release = () => {
     try {
-      unlinkSync(lock)
+      // 只删自己那把：锁可能已被接手，删掉别人的等于放两个人同时进。
+      if (parseLock(readFileSync(lock, 'utf8')).token === token) unlinkSync(lock)
     } catch {
-      // 锁文件已经不在（另一个进程清理过），忽略
+      // 锁文件已经不在，或读不到 —— 都不需要我们处理
     }
   }
   for (let i = 0; i < tries; i += 1) {
@@ -372,7 +399,7 @@ function withLock(fn, { tries = 200, waitMs = 50 } = {}) {
       // 先 openSync('wx') 再 writeFileSync 中间有一个空档，别的进程会把空文件读成 0、
       // 判成年老失锁并删掉，于是两个进程同时持锁（实测就是这么丢的数据）。
       const fd = openSync(lock, 'wx')
-      writeSync(fd, String(Date.now()))
+      writeSync(fd, `${Date.now()}|${token}|${process.pid}`)
       closeSync(fd)
       // die() 走 process.exit，finally 不会执行：用 exit 钩子兜底。
       // 否则一次参数错误就能留下锁，把后面所有改写型命令全卡死。
@@ -384,14 +411,16 @@ function withLock(fn, { tries = 200, waitMs = 50 } = {}) {
         release()
       }
     } catch (error) {
-      if (error?.code !== 'EEXIST') throw error
-      // 陈旧锁：持有者崩在中间，超过 60s 视为失效。
-      // 读不到数字（空文件/半截写入）一律按「刚创建」处理 —— 宁可多等 10 秒，
+      // Windows 上另一个进程正拿着 `.lock` 时，openSync('wx') 有时报 EPERM/EBUSY 而不是 EEXIST；
+      // 那不是缺陷，只是「别人正在写」，跟 EEXIST 一样退回去重试。
+      if (!['EEXIST', 'EPERM', 'EBUSY', 'EACCES'].includes(error?.code)) throw error
+      // 陈旧锁：持有者崩在中间。要求「超过 60s」且「持有者进程确实不在」。
+      // 读不到内容（空文件/半截写入）一律按「刚创建」处理 —— 宁可多等，
       // 也不能把别人正持有的锁删掉：那等于没有锁。
       try {
-        const stamp = Number(readFileSync(lock, 'utf8'))
-        const age = Date.now() - stamp
-        if (Number.isFinite(stamp) && stamp > 0 && age > 60000) unlinkSync(lock)
+        const current = parseLock(readFileSync(lock, 'utf8'))
+        const age = Date.now() - current.stamp
+        if (current.stamp > 0 && age > 60000 && lockPidAlive(current.pid) === false) unlinkSync(lock)
       } catch {
         // 读不到就继续等
       }

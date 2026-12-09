@@ -3,6 +3,18 @@
 All notable changes to `agent-user-profile` (package name `dsh-user-profile`).
 The portrait schema version is tracked separately and lives in `config.json`.
 
+## 0.5.7 — 2026-12-10
+
+### Fixed
+- 锁文件从「一个时间戳」改成 `<毫秒>|<token>|<pid>`：写入者活过 60 秒不再被别人当成陈旧锁抢走（一个 100 秒的大批量导入曾被第二个进程接手，两个写者同时改 `declarations.jsonl`）。接手前用 `process.kill(pid, 0)` 确认对方真的不在了，EPERM 视为「还活着」。
+- 释放锁只删自己那把（比对 token）：锁已被接手时不再无条件 `unlink` 别人的锁。
+- Windows 上 `openSync(lock, 'wx')` 撞到 `EPERM`/`EBUSY`（对方正持有、文件共享模式不允许）按可重试处理；之前会直接抛错崩掉，全量测试第一次跑就撞到过。
+- `DSH_PROFILE_LOCK_TRIES` 可覆盖重试次数，测试用 2 次快速失败。
+
+### Tests
+- `tests/audit-15.mjs` T21a「活着的持有者 + 超 60 秒也不抢锁」、T21b「持有者进程消失才接手」（66 项）。
+- 全量 `node scripts/test-all.mjs` 29 步连跑两次全绿。
+
 ## 0.5.6 — 2026-12-10
 
 ### Fixed — 外部强模型审查后逐条复核成立的问题（v40.1）
