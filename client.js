@@ -845,6 +845,23 @@ window.__ModuleLoader__.load({
     function ExpiredGroup({ data, run, busy }) {
       const expired = Array.isArray(data.expiredItems) ? data.expiredItems : []
       if (expired.length === 0) return null
+      // 「清掉全部」原来发 forget --expired，删的是库里**所有**过期记录：
+      // 包括列表只显示前 30 条之外的、以及已经先放下的那些。用户看到的和删掉的不一致。
+      // 现在只发看得见的 id，并且要点第二下确认。
+      const [armed, setArmed] = React.useState(false)
+      const clearVisible = () => {
+        if (armed !== true) {
+          setArmed(true)
+          setTimeout(() => setArmed(false), 5000)
+          return
+        }
+        setArmed(false)
+        run({ action: 'forget', ids: expired.map((row) => row.id) })
+      }
+      const total = Number(data?.stats?.expired ?? expired.length)
+      const scopeText = total > expired.length
+        ? `已过期 ${total} 条（列表显示 ${expired.length} 条）`
+        : `已过期 ${expired.length} 条`
 
       const rows = expired.map((row) => {
         const cells = [
@@ -870,8 +887,12 @@ window.__ModuleLoader__.load({
 
       return h('div', { style: { marginTop: '18px' } }, [
         h('div', { key: 'bar', style: styles.toolbar },
-          h('span', { style: styles.meta }, `已过期 ${expired.length} 条（不再参与画像，记录还在）`),
-          h('button', { style: styles.button, disabled: busy, onClick: () => run({ action: 'forgetExpired' }) }, '清掉全部')),
+          h('span', { style: styles.meta }, `${scopeText}（不再参与画像，记录还在）`),
+          h('button', {
+            style: { ...styles.button, ...styles.buttonDanger, ...(armed ? { background: T.layer2, fontWeight: 600 } : {}) },
+            disabled: busy,
+            onClick: clearVisible,
+          }, armed === true ? `确认删除 ${expired.length} 条` : '清掉这些')),
         h('table', { key: 'table', style: styles.table },
           h('thead', null, h('tr', null,
             h('th', { style: styles.th }, '维度'),
@@ -1092,6 +1113,24 @@ window.__ModuleLoader__.load({
 
     // ---------------------------------------------------------- 备份与重置
 
+    /** 会整库删除的动作一律要点第二下（与批量删除同一套节流）。 */
+    function ConfirmingButton({ label, confirmLabel, tone, busy, onConfirm }) {
+      const [armed, setArmed] = React.useState(false)
+      return h(Btn, {
+        disabled: busy,
+        tone,
+        onClick: () => {
+          if (armed !== true) {
+            setArmed(true)
+            setTimeout(() => setArmed(false), 5000)
+            return
+          }
+          setArmed(false)
+          onConfirm()
+        },
+      }, armed === true ? confirmLabel : label)
+    }
+
     function DataTab({ data, run, busy }) {
       const [out, setOut] = React.useState('')
       const [json, setJson] = React.useState('')
@@ -1263,8 +1302,14 @@ window.__ModuleLoader__.load({
             h('span', { style: styles.note }, '恢复后立即重新进入画像；也可以在条目页逐条恢复。'))) : null,
         (data.stats?.expired ?? 0) > 0 ? h(Section, { title: `已到期 · ${data.stats.expired} 条`, extra: h('span', { style: styles.note }, '临时状态过了保质期：不进画像，记录还在') },
           h('div', { style: styles.formRow },
-            h(Btn, { disabled: busy, onClick: () => run({ action: 'forgetExpired' }) }, '清理到期记录'),
-            h('span', { style: styles.note }, '清理前自动留一份快照；也可以改到期时间让它重新生效。'))) : null,
+            h(ConfirmingButton, {
+              label: '清理到期记录',
+              confirmLabel: `确认清理全部 ${data.stats.expired} 条`,
+              tone: 'danger',
+              busy,
+              onConfirm: () => run({ action: 'forgetExpired' }),
+            }),
+            h('span', { style: styles.note }, '这里清的是库里全部到期记录（含未显示的）；清理前自动留一份快照，也可以改到期时间让它重新生效。如果只想清看得见的那些，用条目页底部的「清掉这些」。'))) : null,
         (data.stats?.faded ?? 0) > 0 ? h(Section, { title: `已淡化 · ${data.stats.faded} 条`, extra: h('span', { style: styles.note }, '长期没再提起：不再自动带入，条目仍在画像里') },
           h('div', { style: styles.formRow },
             h('span', { style: styles.note }, '想让它重新生效：在条目页点一次「改成现在」，或把它置顶。'))) : null,

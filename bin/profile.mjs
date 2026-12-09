@@ -318,6 +318,10 @@ const round = (n, digits = 2) => Number(Number(n ?? 0).toFixed(digits))
 class BatchSkip extends Error {}
 
 let batchMode = false
+// `--batch -` 要在进锁之前把 stdin 读完：否则锁会一直握着等 EOF，别处写入全被拖住。
+let batchStdinCache = null
+// 一条画像应当是一句可复用的话。批量与单条共用同一个上限，避免两处各写一个 400。
+const MAX_FACT = 400
 
 function die(message) {
   // 批量导入时一行不合法（空串、命中隐私闸门、太长）不该让整批失败：
@@ -916,50 +920,81 @@ function decayOf(item, config, nowMs = Date.now()) {
   }
 }
 
+function parseBatchRows(text) {
+  // 只去掉列表标记（`- ` / `* ` / `• ` / `1. ` / `1、`），不再吞正文里的数字：
+  // 旧正则把「24-hour time format」削成「hour」，等于替用户改了原话。
+  const rows = []
+  const marker = /^\s*(?:[-*•]|\d+[.)、])\s+/
+  text.split(/\r?\n/).forEach((raw, index) => {
+    const line = raw.replace(marker, '').trim()
+    if (line.length === 0) return
+    if (line.startsWith('#') || line.startsWith('//')) return
+    rows.push({ line, sourceLine: index + 1 })
+  })
+  return rows
+}
+
 function cmdDeclareBatch(path, flags) {
-  const text = path === '-' ? readFileSync(0, 'utf8') : readFileSync(path, 'utf8')
-  const lines = text
-    .split(/\r?\n/)
-    .map((line) => line.replace(/^\s*[-*\u2022\d.、]+\s*/, '').trim())
-    .filter((line) => line.length > 0 && !line.startsWith('#') && !line.startsWith('//'))
-  if (lines.length === 0) die('--batch 文件里没有可用的行（空行、# 注释、分隔符不算）')
+  // 先把输入读完再动锁（stdin 由 main() 预读进 batchStdinCache）。
+  const text = path === '-' ? (batchStdinCache ?? readFileSync(0, 'utf8')) : readFileSync(path, 'utf8')
+  const rows = parseBatchRows(text)
+  if (rows.length === 0) die('--batch 文件里没有可用的行（空行、# 注释、分隔符不算）')
 
   const baseFlags = { ...flags }
   delete baseFlags.batch
-  if (typeof baseFlags.dim !== 'string' || baseFlags.dim.length === 0) delete baseFlags.dim
-  // 批量时不再从命令行推导 key：每行走「没有 key」的自动派生，才可能各自成条。
   delete baseFlags.key
+  if (typeof baseFlags.dim !== 'string' || baseFlags.dim.length === 0) delete baseFlags.dim
 
-  const before = readJsonl(p('declarations.jsonl')).length
+  // 整批共用的参数先验一次：坏维度是「参数错」，不是「每行都跳过」。
+  // 旧行为 exit 0 写 0 条，把配置错误伪装成了成功的空操作。
+  const config = loadConfig()
+  if (typeof baseFlags.dim === 'string' && !config.dimensions.includes(baseFlags.dim)) {
+    die(`未知维度 ${baseFlags.dim}；可用：${config.dimensions.join(', ')}`)
+  }
+  if (baseFlags.confidence !== undefined && Number.isFinite(Number(baseFlags.confidence))) {
+    const given = Number(baseFlags.confidence)
+    if (given < 0 || given > 1) die(`--confidence 应在 0 与 1 之间（收到 ${baseFlags.confidence}）`)
+  }
+
+  const count = () => ({
+    declarations: readJsonl(p('declarations.jsonl')).length,
+    pending: readJsonl(p('pending.jsonl')).length,
+  })
+  let added = 0
   let skipped = 0
   const skippedLines = []
   const originalWrite = process.stdout.write.bind(process.stdout)
   batchMode = true
-  for (const [index, line] of lines.entries()) {
-    try {
-      process.stdout.write = () => true // 单条 declare 会打印整份画像，批量时只留汇总
-      cmdDeclare({ flags: { ...baseFlags, fact: line } })
-    } catch (error) {
-      if (!(error instanceof BatchSkip)) {
+  try {
+    for (const row of rows) {
+      const previous = count()
+      try {
+        process.stdout.write = () => true // 单条 declare 会打印整份画像，批量只要汇总
+        // 超长正文不再截断后照样入库：文档承诺的是跳过，静默削成 400 字等于改了用户原话。
+        if (row.line.length > MAX_FACT) throw new BatchSkip(`超过 ${MAX_FACT} 字，请拆成几条`)
+        cmdDeclare({ flags: { ...baseFlags, fact: row.line } })
+        const next = count()
+        // `--pending` 落在 pending.jsonl：旧计数只看 declarations，把新候选算成了「合并」。
+        added += Math.max(0, next.declarations - previous.declarations) + Math.max(0, next.pending - previous.pending)
+      } catch (error) {
+        if (!(error instanceof BatchSkip)) throw error
+        skipped += 1
+        // 只报「第几行 + 原因」，不回显正文：被拦的那行往往正是含证件号/密码的原文，
+        // 打印到终端、面板回执或 MCP 结果里，等于拦截本身又泄漏了一次。
+        if (skippedLines.length < 5) {
+          skippedLines.push(`第 ${row.sourceLine} 行（${String(error.message).split('\n')[0]}）`)
+        }
+      } finally {
         process.stdout.write = originalWrite
-        batchMode = false
-        throw error
       }
-      skipped += 1
-      // 只报「第几行 + 原因」，不回显正文：被拦的那行往往正是含证件号/密码的原文，
-      // 把它打印到终端、面板回执或 MCP 结果里，等于拦截本身又泄漏了一次。
-      if (skippedLines.length < 5) skippedLines.push(`第 ${index + 1} 行（${String(error.message).split('\n')[0]}）`)
-    } finally {
-      process.stdout.write = originalWrite
     }
+  } finally {
+    batchMode = false
+    process.stdout.write = originalWrite
   }
-  batchMode = false
-  process.stdout.write = originalWrite
 
-  const after = readJsonl(p('declarations.jsonl')).length
-  const added = Math.max(0, after - before)
-  const merged = Math.max(0, lines.length - skipped - added)
-  const parts = [`批量记录：${lines.length} 行 → 新增 ${added} 条，合并/更新 ${merged} 条`]
+  const merged = Math.max(0, rows.length - skipped - added)
+  const parts = [`批量记录：${rows.length} 行 → 新增 ${added} 条，合并/更新 ${merged} 条`]
   if (skipped > 0) parts.push(`跳过 ${skipped} 行`)
   console.log(parts.join('，'))
   if (skippedLines.length > 0) {
@@ -975,7 +1010,6 @@ function cmdDeclare({ flags }) {
   if (rawFact.length === 0) die('缺少 --fact "要记录的内容"')
   // 一条画像应当是一句可复用的话。超长正文八成是把整段对话塞进来了：
   // 截断并明确告知，比让它撑爆注入预算或静默丢进待审更诚实。
-  const MAX_FACT = 400
   const truncated = rawFact.length > MAX_FACT
   const fact = truncated ? `${rawFact.slice(0, MAX_FACT - 1)}…` : rawFact
   const config = loadConfig()
@@ -2149,6 +2183,15 @@ function cmdPanel() {
       built: builtDeclarations,
       live: liveDeclarations.length,
     }
+  // 一次读盘给三处用（健康度、已过期列表、统计）。旧版每处各读一次，缓存 miss 时要解析三遍。
+  const declRows = readJsonl(p('declarations.jsonl'))
+  // 画像还没重建时，同一条会既在 items 里（仍在注入）又在过期列表里（已过期）：
+  // 过期组只列「已经不在画像里」的，重复的那条留在条目页，等下次构建自然消失。
+  const shownIds = new Set(items.map((item) => item.id))
+  const expiredRows = declRows
+    .filter((row) => row !== null && typeof row === 'object' && row.retiredAt === undefined && isExpired(row))
+    .filter((row) => !shownIds.has(row.id))
+    .sort((a, b) => String(a.expiresAt).localeCompare(String(b.expiresAt)))
   const payload = {
     ok: true,
     // 配置损坏时会在这里说一句：面板读到的可能不是用户原本的设置。
@@ -2190,7 +2233,7 @@ function cmdPanel() {
     live: liveStats,
     drift,
     redactionInfo: { patternCount: (config.redaction.patterns ?? []).length, presets: config.redaction.presets ?? [] },
-    health: healthOf(config, readJsonl(p("declarations.jsonl")), profile),
+    health: healthOf(config, declRows, profile),
     items: items.map((item, index) => ({
       rank: index + 1,
       partition: partitionOf(item.dim),
@@ -2217,9 +2260,7 @@ function cmdPanel() {
       // 标签从画像里取（build 时已按 dimensionLabels 解析过），拿不到再退回 labelOf
       const labelFor = (dim) => profile?.dimensions?.[dim]?.label ?? labelOf(dim, config)
       const now = Date.now()
-      return readJsonl(p('declarations.jsonl'))
-        .filter((row) => row !== null && typeof row === 'object' && row.retiredAt === undefined && isExpired(row, now))
-        .sort((a, b) => String(a.expiresAt).localeCompare(String(b.expiresAt)))
+      return expiredRows
         .slice(0, 30)
         .map((row) => ({
           id: row.id,
@@ -2364,6 +2405,9 @@ function cmdPanel() {
       scope: { id: activeScope({}, config).id },
     },
     stats: {
+      // 过期总数（不受 30 条展示上限影响）：面板「清掉全部」只清看得见的那部分，
+      // 这里给出真实总数，用户才知道还剩多少没显示。
+      expired: expiredRows.length,
       items: payload.items.length,
       declared: liveStats.declarations,
       modelFacts: liveStats.modelFacts,
@@ -2521,13 +2565,27 @@ function listSnapshots(limit = 20) {
  * 面板上的「延长 30 天」就是这条命令，避免让人重新记一遍。
  */
 function cmdSnooze({ flags }) {
-  const days = Number.parseInt(String(flags.days ?? '30'), 10)
+  // 严格整数：`--days 3650.9` 曾被 parseInt 截成 3650 后照做，用户以为会被拒，结果真续了一年。
+  const raw = String(flags.days ?? '30').trim()
+  if (!/^\d+$/.test(raw)) die('--days 要填 1..3650 的整数')
+  const days = Number(raw)
   if (!Number.isFinite(days) || days < 1 || days > 3650) die('--days 要在 1..3650 之间')
+  // 「先放下」的条目仍带着旧的 expiresAt，但它本来就不进画像：
+  // 给它续期会报告成功、条目却没回来，所以先挑出这种情况说清楚。
+  const selector = declarationSelector(flags, 'snooze')
+  const matched = readJsonl(p('declarations.jsonl')).filter((record) => selector.hit(record))
+  if (matched.length === 0) die('没有匹配的条目')
+  if (matched.every((record) => record.retiredAt !== undefined)) {
+    die('这些条目已经先放下，恢复（restore）之后再延长')
+  }
+  if (!matched.some((record) => isExpired(record) && record.retiredAt === undefined)) {
+    die('没有已过期的条目可延长（未过期的不改到期日）')
+  }
   const until = new Date(Date.now() + days * 86400000).toISOString()
   const touched = markDeclarations(
     flags,
     'snooze',
-    (record) => isExpired(record),
+    (record) => isExpired(record) && record.retiredAt === undefined,
     (record) => ({
       ...record,
       expiresAt: until,
@@ -3984,6 +4042,8 @@ function main() {
   }
   // 有的命令（backup 上传备份）是 async 的：withLock 只保证「同步段」互斥，
   // 所以网络类命令不进 MUTATING，这里统一兜住返回的 Promise。
+  // `declare --batch -`：先把管道读完，再进锁。锁内等 EOF 会把别处的写入一起拖住。
+  if (command === 'declare' && flags.batch === '-') batchStdinCache = readFileSync(0, 'utf8')
   const outcome = MUTATING.has(command)
     ? withLock(() => {
       repairStore()

@@ -565,6 +565,19 @@ function assertArgv(args) {
   return args.flat()
 }
 
+/**
+ * CLI 成功时的 stdout 前段是整份画像 markdown，最后才是结论（已记录/已延长/已删除…）。
+ * 面板提示条只该显示那句话，否则点一次按钮会在提示里刷出整页正文。
+ */
+function receiptOf(result) {
+  const lines = String(result?.output ?? '')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+  const note = lines.filter((line) => /^(已|批量)/.test(line)).pop()
+  return note ?? lines[lines.length - 1] ?? '已完成'
+}
+
 function runCli(args, timeoutMs = 15000) {
     try {
       const out = execFileSync(process.execPath, [CLI_PATH, ...assertArgv(args)], {
@@ -653,8 +666,17 @@ function runCli(args, timeoutMs = 15000) {
       else if (typeof ids === 'string' && ids.length > 0) args.push(['--ids', ids])
       else if (typeof input.id === 'string' && input.id.length > 0) args.push(['--id', input.id])
       else return { ok: false, error: '缺少 id / ids / all' }
-      if (Number.isFinite(Number(input.days))) args.push(['--days', String(Number(input.days))])
-      return runCli(args)
+      // 面板传来的 days 可能是 "garbage"：旧实现用 Number.isFinite 静默丢掉、回落到 CLI 默认 30 天，
+      // 用户以为填错了会被拒，结果真续了一个月。现在明确报错。
+      if (input.days !== undefined && input.days !== null && input.days !== '') {
+        const days = Number(input.days)
+        if (!Number.isInteger(days) || days < 1 || days > 3650) return { ok: false, error: 'days 要填 1..3650 的整数' }
+        args.push(['--days', String(days)])
+      }
+      const result = runCli(args)
+      if (result.ok !== true) return result
+      // 回执只留结论行：CLI 成功时会把整份画像 markdown 打出来，面板提示条里滚一整页没法看。
+      return { ok: true, output: receiptOf(result) }
     },
     /** 置顶：每轮注入必带，不受相关性闸门影响。 */
     pin(input) {

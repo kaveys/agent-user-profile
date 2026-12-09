@@ -30,6 +30,7 @@
  *   T11 面板通过真实 HTTP 新增一条声明，并原样返回 CLI 错误
  *   T17 过期条目不进画像、面板能看见、snooze 能拉回来（v40）
  *   T18 declare --batch 逐行入库、隐私行被拦、坏行不中断整批（v40）
+ *   T19 v40.1 回归：行号/正文不被削/超长跳过/坏参数整批失败/--pending 计数/snooze 约束/面板去重
  */
 import { execFileSync, spawn } from 'node:child_process'
 import { mkdtempSync, readFileSync, writeFileSync, existsSync, readdirSync, appendFileSync, rmSync, unlinkSync } from 'node:fs'
@@ -426,7 +427,7 @@ check('T10 MCP 拒绝以 -- 开头的参数值', /不能以 -- 开头/.test(mcpT
   check('T17d 续期天数不合法时明确报错', bad.ok === false && /1\.\.3650/.test(bad.text), bad.text.slice(0, 40))
 
   const notExpired = cliFail(['snooze', '--id', row.id, '--days', '7'])
-  check('T17e 对没过期的条目续期会被拒绝', notExpired.ok === false && /没有匹配的条目/.test(notExpired.text), notExpired.text.slice(0, 40))
+  check('T17e 对没过期的条目续期会被拒绝', notExpired.ok === false && /没有已过期的条目可延长|没有匹配的条目/.test(notExpired.text), notExpired.text.slice(0, 40))
 }
 
 // ---- T18 批量记：一行一条，坏行不中断整批（v40） ----
@@ -459,6 +460,85 @@ check('T10 MCP 拒绝以 -- 开头的参数值', /不能以 -- 开头/.test(mcpT
   writeFileSync(empty, '# 只有注释\n\n', 'utf8')
   const bad = cliFail(['declare', '--batch', empty])
   check('T18d 空批次直接报错而不是静默成功', bad.ok === false && /没有可用的行/.test(bad.text), bad.text.slice(0, 30))
+}
+
+// ---- T19 v40.1：GPT 审查后逐条复核成立的缺陷的回归 ----
+{
+  const home2 = mkdtempSync(join(tmpdir(), 'dsh-profile-a19-'))
+  const env2 = { ...env, DSH_USER_PROFILE_HOME: home2 }
+  const cli2 = (args) => execFileSync(process.execPath, [CLI, ...args], { encoding: 'utf8', env: env2, cwd: HERE })
+  const cli2Fail = (args) => {
+    try {
+      execFileSync(process.execPath, [CLI, ...args], { encoding: 'utf8', env: env2, cwd: HERE, stdio: 'pipe' })
+      return { ok: true, text: '' }
+    } catch (error) {
+      return { ok: false, text: `${error.stdout ?? ''}${error.stderr ?? ''}` }
+    }
+  }
+  const read2 = (name) => readFileSync(join(home2, name), 'utf8')
+  const rows2 = () => (existsSync(join(home2, 'declarations.jsonl'))
+    ? read2('declarations.jsonl').trim().split('\n').filter((line) => line.trim().length > 0).map((line) => JSON.parse(line))
+    : [])
+  cli2(['init'])
+
+  const file = join(home2, 'batch.txt')
+  writeFileSync(file, [
+    '每周日整理一次待办',
+    '身份证 110101199003071234',
+    `偏好${'z'.repeat(420)}`,
+    '喜欢把会议排在上午',
+  ].join('\n') + '\n', 'utf8')
+  const out = cli2(['declare', '--batch', file])
+  const stored = rows2().map((row) => String(row.fact))
+  check('T19a 批量按真实行号报跳过', /第 2 行/.test(out) && /第 3 行/.test(out), out.trim().split('\n').slice(-2).join(' / ').slice(0, 70))
+  check('T19b 超长行跳过而不是截断入库', !stored.some((fact) => /z{20,}/.test(fact)), `facts=${stored.length}`)
+  check('T19c 超长行写明原因', /超过 400 字/.test(out), (out.match(/超过[^\n]*/) ?? ['(none)'])[0])
+  check('T19d 正常行仍然入库', stored.some((fact) => fact.includes('每周日整理一次待办')) && stored.some((fact) => fact.includes('会议排在上午')))
+
+  const file2 = join(home2, 'batch2.txt')
+  writeFileSync(file2, '24-hour time format for schedules\n1. 喜欢短会\n- 讨厌电话\n', 'utf8')
+  cli2(['declare', '--batch', file2])
+  const facts2 = rows2().map((row) => String(row.fact))
+  check('T19e 正文里的数字不被当列表符削掉', facts2.some((fact) => fact === '24-hour time format for schedules'), facts2.join(' | ').slice(0, 60))
+  check('T19f 真正的列表标记仍被剥掉', facts2.some((fact) => fact === '喜欢短会') && facts2.some((fact) => fact === '讨厌电话'))
+
+  const beforeBad = rows2().length
+  const badDim = cli2Fail(['declare', '--batch', file2, '--dim', 'does_not_exist'])
+  check('T19g 坏维度整批失败、一条不写', badDim.ok === false && /未知维度/.test(badDim.text) && rows2().length === beforeBad, badDim.text.slice(0, 30))
+
+  const file3 = join(home2, 'batch3.txt')
+  writeFileSync(file3, '每天先看邮件\n每天先看邮件\n不熬夜\n', 'utf8')
+  const pendOut = cli2(['declare', '--batch', file3, '--pending'])
+  const pendCount = read2('pending.jsonl').trim().split('\n').filter((line) => line.trim().length > 0).length
+  const addedMatch = pendOut.match(/新增 (\d+) 条/)
+  check('T19h --pending 时新增计数与待审文件一致', Number(addedMatch?.[1]) === pendCount, `报 ${addedMatch?.[1]} / 文件 ${pendCount}`)
+
+  cli2(['declare', '--dim', 'habits', '--fact', 'T19 过期样本', '--ttl', '1d'])
+  const declPath = join(home2, 'declarations.jsonl')
+  const list = read2('declarations.jsonl').trim().split('\n').filter((line) => line.trim().length > 0).map((line) => JSON.parse(line))
+  const sample = list.find((item) => String(item.fact).includes('T19 过期样本'))
+  sample.expiresAt = new Date(Date.now() - 86400000).toISOString()
+  writeFileSync(declPath, `${list.map((item) => JSON.stringify(item)).join('\n')}\n`, 'utf8')
+
+  const frac = cli2Fail(['snooze', '--id', sample.id, '--days', '3650.9'])
+  check('T19i 小数天数被拒绝（不再悄悄截断）', frac.ok === false && /整数/.test(frac.text), frac.text.slice(0, 40))
+
+  // 此时 profile.json 还是 declare 时构建的，样本仍在 items 里；过期组不该再重复列它。
+  const panel = JSON.parse(cli2(['panel']))
+  const dup = (panel.expiredItems ?? []).filter((item) => (panel.items ?? []).some((live) => live.id === item.id))
+  check('T19j 过期组不重复列画像里还生效的条目', dup.length === 0, `dup=${dup.length}`)
+  check('T19k 面板给出过期总数（不受 30 条上限影响）', typeof panel.stats?.expired === 'number', `expired=${panel.stats?.expired}`)
+
+  cli2(['retire', '--id', sample.id])
+  const retired = cli2Fail(['snooze', '--id', sample.id, '--days', '7'])
+  check('T19l 已放下的条目不会被报成「续期成功」', retired.ok === false && /先放下/.test(retired.text), retired.text.slice(0, 40))
+
+  const clientSrc = readFileSync(join(HERE, 'client.js'), 'utf8')
+  check('T19m 过期组按可见 id 删除、两处整库动作都要确认',
+    /action: 'forget', ids: expired\.map/.test(clientSrc)
+    && /armed === true \? `确认删除/.test(clientSrc)
+    && /confirmLabel: `确认清理全部/.test(clientSrc),
+    'ok')
 }
 
 console.log('')
