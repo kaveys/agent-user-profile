@@ -541,6 +541,81 @@ check('T10 MCP 拒绝以 -- 开头的参数值', /不能以 -- 开头/.test(mcpT
     'ok')
 }
 
+
+// ---- T20 宿主动作层：面板三个按钮真正发的 payload（v40.2） ----
+{
+  const home = mkdtempSync(join(tmpdir(), 'dsh-profile-a15-actions-'))
+  const savedHome = process.env.DSH_USER_PROFILE_HOME
+  const savedDiag = process.env.DSH_PROFILE_DIAG
+  process.env.DSH_USER_PROFILE_HOME = home
+  process.env.DSH_PROFILE_DIAG = '0'
+  const testEnv = { ...process.env }
+  const run = (args) => execFileSync(process.execPath, [CLI, ...args], { encoding: 'utf8', env: testEnv, cwd: HERE, stdio: 'pipe' })
+  const routes = new Map()
+  const server = createServer((req, res) => {
+    const handler = routes.get(req.url)
+    if (handler) handler(req, res)
+    else { res.writeHead(404); res.end() }
+  })
+  try {
+    run(['init'])
+    const { apply } = await import('../index.js')
+    apply({
+      on: () => {},
+      inject(dependencies, callback) {
+        if (dependencies.includes('webServer')) callback({
+          effect: (register) => register(),
+          webServer: { register: ({ path, handler }) => routes.set(path, handler) },
+        }, { requestRejection: () => undefined })
+        else callback({})
+      },
+      loader: {},
+    }, {})
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const url = `http://127.0.0.1:${server.address().port}`
+    const post = async (payload) => {
+      const response = await fetch(url + '/user-profile/action', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload),
+      })
+      return { status: response.status, body: await response.json() }
+    }
+    const decls = () => readFileSync(join(home, 'declarations.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line))
+
+    run(['declare', '--dim', 'habits', '--fact', '周末整理一次笔记', '--key', 'habits.notes'])
+    for (const [fact, key] of [['早上先看一眼 CI', 'habits.ci'], ['先跑一遍 lint 再提交', 'habits.lint']]) {
+      run(['declare', '--dim', 'habits', '--fact', fact, '--key', key, '--expires', '2020-01-01'])
+    }
+    const keepId = decls().find((row) => row.expiresAt === undefined)?.id
+    const expiredIds = decls().filter((row) => row.expiresAt !== undefined).map((row) => row.id)
+    check('T20a 造出两条已过期 + 一条常态', expiredIds.length === 2 && decls().length === 3, JSON.stringify(decls().map((r) => [r.id, r.expiresAt])))
+
+    const badDays = await post({ action: 'snooze', id: expiredIds[0], days: 'garbage' })
+    check('T20b 脏 days 被宿主拒绝', badDays.body.ok === false && String(badDays.body.error ?? '').includes('整数'), JSON.stringify(badDays.body))
+
+    const good = await post({ action: 'snooze', id: expiredIds[0], days: 30 })
+    const oneLine = String(good.body.output ?? '')
+    check('T20c snooze 回执只有一句结论，不含整份画像', good.body.ok === true && oneLine.length > 0 && oneLine.length < 120 && !oneLine.includes('## '), oneLine.slice(0, 160))
+
+    const dropped = await post({ action: 'forget', ids: [expiredIds[1]] })
+    const left = decls().map((row) => row.id)
+    check('T20d 按 id 删除只动那一条', dropped.body.ok === true && left.length === 2 && !left.includes(expiredIds[1]) && left.includes(keepId), JSON.stringify(left))
+
+    const all = await post({ action: 'forgetExpired' })
+    // T20c 把 expiredIds[0] 续到了 2027，所以整库清理只该删掉剩下那条已过期的。
+    const leftIds = decls().map((row) => row.id)
+    // T20c 把 expiredIds[0] 续到 2027，此时库内没有到期项：要么明确报「没有」，要么成功但零删除；两种都不许动常态条目。
+    const cleared = all.body.ok === true || /没有匹配的记录|没有已过期/.test(String(all.body.error ?? ''))
+    check('T20e 没有可清理时不误删（续期过的不动）', cleared && leftIds.length === 2 && leftIds.includes(keepId) && leftIds.includes(expiredIds[0]) && !leftIds.includes(expiredIds[1]), JSON.stringify({ body: all.body, leftIds }))
+  } finally {
+    server.close()
+    process.env.DSH_USER_PROFILE_HOME = savedHome
+    if (savedDiag === undefined) delete process.env.DSH_PROFILE_DIAG
+    else process.env.DSH_PROFILE_DIAG = savedDiag
+    try { rmSync(home, { recursive: true, force: true }) } catch {}
+  }
+}
+
 console.log('')
 if (failures.length === 0) {
   console.log(`第十五轮排查：全部通过（${passed} 项）`)

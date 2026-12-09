@@ -355,6 +355,43 @@ if (form !== undefined) {
     const last = posted.at(-1)
     check('点「延长 30 天」发出 snooze 请求', last?.action === 'snooze' && last?.days === 30, JSON.stringify(last))
   }
+  // 「清掉这些」两段确认：第一下只换文案、不发请求；第二下才按可见 id 删除。
+  panelData = {
+    ...panel,
+    stats: { ...panel.stats, expired: 3 },
+    expiredItems: [
+      { id: 'dcl_exp_1', dim: 'habits', dimLabel: '习惯与节奏', key: 'habits.old', text: '早上先看一眼 CI', expiresAt: '2026-01-01T00:00:00.000Z', expiredDays: 3 },
+      { id: 'dcl_exp_2', dim: 'habits', dimLabel: '习惯与节奏', key: 'habits.old2', text: '先跑一遍 lint', expiresAt: '2026-01-02T00:00:00.000Z', expiredDays: 2 },
+    ],
+  }
+  let confirmView = await chooseTab('条目')
+  const beforeCount = posted.length
+  const armButton = () => findNode(confirmView, (node) => node.type === 'button' && ['清掉这些', '确认删除 2 条'].includes(textOf(node).trim()))
+  check('「清掉这些」默认不是确认态', textOf(armButton()).trim() === '清掉这些', textOf(armButton()).trim())
+  armButton().props.onClick()
+  confirmView = await settle(section, {})
+  check('第一下只换成确认文案，不发请求', textOf(armButton()).trim() === '确认删除 2 条' && posted.length === beforeCount,
+    `${textOf(armButton()).trim()} / ${posted.length - beforeCount}`)
+  armButton().props.onClick()
+  await settle(section, {})
+  const bulk = posted.at(-1)
+  check('第二下按可见 id 发 forget，而不是 --expired',
+    bulk?.action === 'forget' && JSON.stringify(bulk?.ids) === JSON.stringify(['dcl_exp_1', 'dcl_exp_2']), JSON.stringify(bulk))
+
+  const dataTab = await chooseTab('备份与重置')
+  check('数据页「清理到期记录」写明范围与条数', textOf(dataTab).includes('含未显示') && textOf(dataTab).includes('3 条'), textOf(dataTab).slice(-140))
+  const wholeButton = () => findNode(currentTree, (node) => node.type === 'button'
+    && ['清理到期记录', '确认清理全部 3 条'].includes(textOf(node).trim()))
+  let currentTree = dataTab
+  check('整库清理默认不是确认态', textOf(wholeButton()).trim() === '清理到期记录', textOf(wholeButton()).trim())
+  const beforeWhole = posted.length
+  wholeButton().props.onClick()
+  currentTree = await settle(section, {})
+  check('第一下换成「确认清理全部 3 条」，不发请求', textOf(wholeButton()).trim() === '确认清理全部 3 条' && posted.length === beforeWhole,
+    `${textOf(wholeButton()).trim()} / ${posted.length - beforeWhole}`)
+  wholeButton().props.onClick()
+  await settle(section, {})
+  check('第二下才发 forgetExpired', posted.at(-1)?.action === 'forgetExpired', JSON.stringify(posted.at(-1)))
   panelData = panel
 }
 

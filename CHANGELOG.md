@@ -22,7 +22,8 @@ The portrait schema version is tracked separately and lives in `config.json`.
 
 ### Tests
 
-- `tests/audit-15.mjs` 增加 T19a–T19m（13 项）覆盖上述修复；全量 `node scripts/test-all.mjs` 29 步通过。
+- `tests/audit-15.mjs` 增加 T19a–T19m（13 项）覆盖上述修复，T20 走真 `index.js` 的 HTTP 动作层验证面板三个按钮的实际 payload（脏 days 被拒、回执单句、按 id 删除、整库清理不误删），共 63 项。
+- `tests/render.mjs` 增加 5 项点击断言：条目页「清掉这些」与备份页「清理到期记录」都必须第一下只换文案、第二下才发请求，且删除范围是看得见的 id。
 
 ## 0.5.5 — 2026-12-10
 
