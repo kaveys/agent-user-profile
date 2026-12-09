@@ -68,7 +68,7 @@ cp -r agent-user-profile ~/.dsh/plugins/dsh-user-profile
 node ~/.dsh/plugins/dsh-user-profile/scripts/register.mjs
 ```
 
-Restart the app once; a "用户画像" (user profile) section appears in Settings with seven tabs. The first run is empty on purpose — it won't invent things about you. Talk to it for a while, add entries yourself, or paste what another AI told you about you into "备份与重置 → 从别的 AI 搬回来" and it will classify, score and de-duplicate it.
+Restart the app once; a "用户画像" (user profile) section appears in Settings with seven tabs. The first run is empty on purpose — it won't invent things about you. To add one yourself, use the form at the top of the items tab — content, category, weight, expiry — the entry lands in the list marked "you said it". Talk to it for a while, or paste what another AI told you about you into "备份与重置 → 从别的 AI 搬回来" and it will classify, score and de-duplicate it.
 
 ### Share the same profile with other tools
 
@@ -85,6 +85,10 @@ A standard MCP server — any MCP client can read the same profile.
 **Will it remember nonsense?** Three gates: only self-descriptions are extracted (translation, homework and error-hunting turns are skipped), unsure items wait for your approval, and near-duplicates are merged instead of piling up.
 
 **Can I undo a deletion?** Yes — a snapshot is taken before every destructive action (last 20 kept), restorable from the panel.
+
+**How do I add an entry without waiting for it to summarise?** Use the form at the top of the items tab (content, category, weight, expiry), or `node bin/profile.mjs declare --dim taste --fact "prefers restrained dark interfaces"`. The entry is stored with source "you said it".
+
+**How do I know why a given turn carried these entries?** `node bin/profile.mjs explain --text "<what the user said>"` lists what was carried, what was blocked, and why each was blocked (over budget / irrelevant to this turn / belongs to another project). It runs the same `selectInjection` the injector uses, so the two cannot quote different numbers.
 
 **What if there is something it should know every single time?** **Pin** that entry. Pinned entries sit at the top of the injected block and skip the relevance filter — they are carried even into a turn about an unrelated compiler error. Pin from the row in the panel, or `node bin/profile.mjs pin --key <key>`.
 
@@ -112,7 +116,7 @@ A standard MCP server — any MCP client can read the same profile.
 Layout: `bin/profile.mjs` (data layer CLI), `lib/` (two pure-function modules for similarity and relevance), `index.js` (host-side capture + injection), `client.js` (settings UI), `mcp/server.mjs` (MCP surface). Zero dependencies, no build step.
 
 ```bash
-npm test                     # everything: syntax, 14 audits, unit, render, compat, e2e, install
+npm test                     # everything: syntax, 15 audits, unit, render, compat, e2e, install
 npm run test:quick           # while iterating: syntax + unit + determinism
 npm run test:list            # print the steps without running them
 ```
