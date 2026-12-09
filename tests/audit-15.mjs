@@ -588,6 +588,14 @@ check('T10 MCP 拒绝以 -- 开头的参数值', /不能以 -- 开头/.test(mcpT
     }
     const keepId = decls().find((row) => row.expiresAt === undefined)?.id
     const expiredIds = decls().filter((row) => row.expiresAt !== undefined).map((row) => row.id)
+    // 宿主窗口与 127.0.0.1 都被 harness 策略禁止操作（HOST_INPUT_DENIED / WCU_POLICY_DENIED），
+    // 所以「面板按钮真的能派发」这条只能从代码层锁死：面板发的每个 action 名都必须在 ACTIONS 里。
+    const hostSrc = readFileSync(join(HERE, 'index.js'), 'utf8')
+    const actionsBlock = hostSrc.slice(hostSrc.indexOf('const ACTIONS = {'), hostSrc.indexOf('const actionHandler'))
+    const declared = ['declare', 'edit', 'forget', 'forgetExpired', 'snooze', 'restore', 'pin', 'retire']
+    const missing = declared.filter((name) => !new RegExp().test(actionsBlock))
+    check('T20a0 面板会用到的 action 都在宿主 ACTIONS 里', missing.length === 0, JSON.stringify(missing))
+
     check('T20a 造出两条已过期 + 一条常态', expiredIds.length === 2 && decls().length === 3, JSON.stringify(decls().map((r) => [r.id, r.expiresAt])))
 
     const badDays = await post({ action: 'snooze', id: expiredIds[0], days: 'garbage' })
