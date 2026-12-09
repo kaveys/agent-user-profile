@@ -330,6 +330,32 @@ if (form !== undefined) {
   check('保存后刷新并显示新条目，清空筛选与内容输入', textOf(refreshed).includes(fact)
     && findNode(refreshed, (node) => node.props?.placeholder === '一句话记下来').props.value === ''
     && findNode(refreshed, (node) => node.props?.placeholder?.startsWith('搜索内容')).props.value === '')
+
+  // v40：「已过期」组 —— 这些条目不在 items 里，只在 expiredItems 里，必须单独渲染出来
+  panelData = {
+    ...panel,
+    expiredItems: [{
+      id: 'dcl_exp_1',
+      dim: 'habits',
+      dimLabel: '习惯与节奏',
+      key: 'habits.old',
+      text: '早上先看一眼 CI',
+      expiresAt: '2026-01-01T00:00:00.000Z',
+      expiredDays: 3,
+    }],
+  }
+  const expiredView = await chooseTab('条目')
+  const expiredText = textOf(expiredView)
+  check('条目页列出已过期条目', expiredText.includes('已过期 1 条') && expiredText.includes('3 天前到期'), expiredText.slice(-160))
+  const extend = findNode(expiredView, (node) => node.type === 'button' && textOf(node).trim() === '延长 30 天')
+  check('过期条目带「延长 30 天」按钮', extend !== undefined)
+  if (extend !== undefined) {
+    extend.props.onClick()
+    await settle(section, {})
+    const last = posted.at(-1)
+    check('点「延长 30 天」发出 snooze 请求', last?.action === 'snooze' && last?.days === 30, JSON.stringify(last))
+  }
+  panelData = panel
 }
 
 try { rmSync(home, { recursive: true, force: true }) } catch {}

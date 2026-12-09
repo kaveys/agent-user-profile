@@ -645,6 +645,17 @@ function runCli(args, timeoutMs = 15000) {
       else return { ok: false, error: '缺少 id / ids / key / dim / all' }
       return runCli(args)
     },
+    /** 续期：过期条目再留一段时间（面板「延长 30 天」）。 */
+    snooze(input) {
+      const args = ['snooze']
+      const ids = Array.isArray(input.ids) ? input.ids.join(',') : input.ids
+      if (input.all === true) args.push(['--all'])
+      else if (typeof ids === 'string' && ids.length > 0) args.push(['--ids', ids])
+      else if (typeof input.id === 'string' && input.id.length > 0) args.push(['--id', input.id])
+      else return { ok: false, error: '缺少 id / ids / all' }
+      if (Number.isFinite(Number(input.days))) args.push(['--days', String(Number(input.days))])
+      return runCli(args)
+    },
     /** 置顶：每轮注入必带，不受相关性闸门影响。 */
     pin(input) {
       const args = ['pin']

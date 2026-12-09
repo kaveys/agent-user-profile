@@ -315,7 +315,14 @@ const nowIso = () => new Date().toISOString()
 const newId = (prefix) => `${prefix}_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
 const round = (n, digits = 2) => Number(Number(n ?? 0).toFixed(digits))
 
+class BatchSkip extends Error {}
+
+let batchMode = false
+
 function die(message) {
+  // 批量导入时一行不合法（空串、命中隐私闸门、太长）不该让整批失败：
+  // 抛出去由调用方计数，最后在汇总里说明跳过了几行。
+  if (batchMode) throw new BatchSkip(String(message))
   process.stderr.write(`dsh-profile: ${message}\n`)
   process.exit(1)
 }
@@ -909,7 +916,60 @@ function decayOf(item, config, nowMs = Date.now()) {
   }
 }
 
+function cmdDeclareBatch(path, flags) {
+  const text = path === '-' ? readFileSync(0, 'utf8') : readFileSync(path, 'utf8')
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^\s*[-*\u2022\d.、]+\s*/, '').trim())
+    .filter((line) => line.length > 0 && !line.startsWith('#') && !line.startsWith('//'))
+  if (lines.length === 0) die('--batch 文件里没有可用的行（空行、# 注释、分隔符不算）')
+
+  const baseFlags = { ...flags }
+  delete baseFlags.batch
+  if (typeof baseFlags.dim !== 'string' || baseFlags.dim.length === 0) delete baseFlags.dim
+  // 批量时不再从命令行推导 key：每行走「没有 key」的自动派生，才可能各自成条。
+  delete baseFlags.key
+
+  const before = readJsonl(p('declarations.jsonl')).length
+  let skipped = 0
+  const skippedLines = []
+  const originalWrite = process.stdout.write.bind(process.stdout)
+  batchMode = true
+  for (const [index, line] of lines.entries()) {
+    try {
+      process.stdout.write = () => true // 单条 declare 会打印整份画像，批量时只留汇总
+      cmdDeclare({ flags: { ...baseFlags, fact: line } })
+    } catch (error) {
+      if (!(error instanceof BatchSkip)) {
+        process.stdout.write = originalWrite
+        batchMode = false
+        throw error
+      }
+      skipped += 1
+      // 只报「第几行 + 原因」，不回显正文：被拦的那行往往正是含证件号/密码的原文，
+      // 把它打印到终端、面板回执或 MCP 结果里，等于拦截本身又泄漏了一次。
+      if (skippedLines.length < 5) skippedLines.push(`第 ${index + 1} 行（${String(error.message).split('\n')[0]}）`)
+    } finally {
+      process.stdout.write = originalWrite
+    }
+  }
+  batchMode = false
+  process.stdout.write = originalWrite
+
+  const after = readJsonl(p('declarations.jsonl')).length
+  const added = Math.max(0, after - before)
+  const merged = Math.max(0, lines.length - skipped - added)
+  const parts = [`批量记录：${lines.length} 行 → 新增 ${added} 条，合并/更新 ${merged} 条`]
+  if (skipped > 0) parts.push(`跳过 ${skipped} 行`)
+  console.log(parts.join('，'))
+  if (skippedLines.length > 0) {
+    console.log('跳过的前几条：')
+    for (const item of skippedLines) console.log(`  · ${item}`)
+  }
+}
+
 function cmdDeclare({ flags }) {
+  if (typeof flags.batch === 'string' && flags.batch.length > 0) return cmdDeclareBatch(flags.batch, flags)
   const dim = typeof flags.dim === 'string' ? flags.dim : 'taste'
   const rawFact = typeof flags.fact === 'string' ? flags.fact.trim() : ''
   if (rawFact.length === 0) die('缺少 --fact "要记录的内容"')
@@ -2151,6 +2211,26 @@ function cmdPanel() {
       firstSeen: item.firstSeen ?? null,
       lastSeen: item.lastSeen ?? null,
     })),
+    // 已过期：还在 declarations 里，但 day 已过 —— 不进画像、不进注入。
+    // 不列出来的后果是它既不在条目里也不在待审里，用户看不到也恢复不了。
+    expiredItems: (() => {
+      // 标签从画像里取（build 时已按 dimensionLabels 解析过），拿不到再退回 labelOf
+      const labelFor = (dim) => profile?.dimensions?.[dim]?.label ?? labelOf(dim, config)
+      const now = Date.now()
+      return readJsonl(p('declarations.jsonl'))
+        .filter((row) => row !== null && typeof row === 'object' && row.retiredAt === undefined && isExpired(row, now))
+        .sort((a, b) => String(a.expiresAt).localeCompare(String(b.expiresAt)))
+        .slice(0, 30)
+        .map((row) => ({
+          id: row.id,
+          dim: row.dim,
+          dimLabel: labelFor(row.dim),
+          key: typeof row.key === 'string' ? row.key : '',
+          text: row.fact,
+          expiresAt: row.expiresAt,
+          expiredDays: Math.max(0, Math.floor((now - Date.parse(row.expiresAt)) / 86400000)),
+        }))
+    })(),
     conflicts: (profile?.conflicts ?? []).map((c) => ({ ...c })),
     pending: pending.map((r) => ({
       id: r.id,
@@ -2433,6 +2513,29 @@ function listSnapshots(limit = 20) {
   } catch {
     return []
   }
+}
+
+/**
+ * 延长保质期。
+ * 过期条目仍在 declarations 里但已被 build 排除，用户看不到它；
+ * 面板上的「延长 30 天」就是这条命令，避免让人重新记一遍。
+ */
+function cmdSnooze({ flags }) {
+  const days = Number.parseInt(String(flags.days ?? '30'), 10)
+  if (!Number.isFinite(days) || days < 1 || days > 3650) die('--days 要在 1..3650 之间')
+  const until = new Date(Date.now() + days * 86400000).toISOString()
+  const touched = markDeclarations(
+    flags,
+    'snooze',
+    (record) => isExpired(record),
+    (record) => ({
+      ...record,
+      expiresAt: until,
+      snoozedAt: nowIso(),
+      snoozeDays: days,
+    }),
+  )
+  console.log(`已延长 ${touched} 条的保质期到 ${until.slice(0, 10)}（${days} 天后）`)
 }
 
 function cmdForget({ flags }) {
@@ -3784,7 +3887,7 @@ async function cmdBackup({ flags }) {
 
 const COMMAND_HELP = {
   init: ['准备数据目录（幂等）', 'init'],
-  declare: ['记一条结论（最常用）', 'declare --dim <维度> --fact "<一句话>" [--key <键>] [--core] [--ttl 30d] [--expires 2026-12-31] [--pending] [--scope project --scope-id <id>（只给 --scope-id 也算项目）] [--session <id>] [--turn <n>] [--excerpt "<原话>"]'],
+  declare: ['记一条结论（最常用）；--batch 可一次贴很多行', 'declare --dim <维度> --fact "<一句话>" [--key <键>] [--core] [--ttl 30d] [--expires 2026-12-31] [--pending] [--scope project --scope-id <id>（只给 --scope-id 也算项目）] [--session <id>] [--turn <n>] [--excerpt "<原话>"]  |  declare --batch <file|->'],
   observe: ['记一轮行为信号（通常由插件自动调用）', 'observe [--tools a,b] [--turns 1]'],
   build: ['把记录重算成画像（写 profile.json / profile.md / inject.md）', 'build [--all-scopes] [--scope-id <id>]'],
   show: ['在终端看画像；--inject 看真实注入块', 'show [--json] [--inject] [--dim <维度>] [--with-keys]'],
@@ -3796,6 +3899,7 @@ const COMMAND_HELP = {
   retire: ['先放下：条目退出画像，记录留着', 'retire --id <id> | --ids a,b | --key <键> | --dim <维度> [--reason "<原因>"]'],
   unretire: ['把「先放下」的条目拿回来', 'unretire --id <id> | --ids a,b | --key <键> | --dim <维度> | --all'],
   pin: ['置顶：每一轮都带上，不受相关性筛选', 'pin --id <id> | --ids a,b | --key <键> | --dim <维度> | --all'],
+  snooze: ['给已过期的条目续期（默认再留 30 天）', 'snooze --id <id> | --ids a,b | --all [--days 30]'],
   unpin: ['取消置顶', 'unpin --id <id> | --ids a,b | --key <键> | --dim <维度> | --all'],
   edit: ['改内容/维度/键/轻重/核心；改完打印新旧对照', 'edit --id <id> | --ids a,b [--fact "<新说法>"] [--dim <维度>] [--key <键>] [--weight 0.8] [--core true|false]'],
   merge: ['把两条并成一条（保留 --keep，并入 --drop）', 'merge --keep <id> --drop <id>'],
@@ -3830,6 +3934,7 @@ const COMMANDS = {
   retire: cmdRetire,
   unretire: cmdUnretire,
   pin: cmdPin,
+  snooze: cmdSnooze,
   unpin: cmdUnpin,
   edit: cmdEdit,
   merge: cmdMerge,
@@ -3854,7 +3959,7 @@ const COMMANDS = {
 // 并发时后写的一方会把前一方刚加的记录覆盖掉（这正是丢记录的元凶）。
 // 追加型命令（declare/observe）也一并加锁：否则它可能恰好插在别人「读」和「写回」之间，
 // 追加的那条会被整表写回抹掉——这正是实测丢 3 条声明的现场。
-const MUTATING = new Set(['declare', 'observe', 'build', 'review', 'forget', 'retire', 'unretire', 'pin', 'unpin', 'edit', 'merge', 'import', 'dims', 'set', 'reset', 'restore', 'validate', 'redact', 'ingest', 'dedupe'])
+const MUTATING = new Set(['declare', 'observe', 'build', 'review', 'forget', 'retire', 'unretire', 'pin', 'unpin', 'snooze', 'edit', 'merge', 'import', 'dims', 'set', 'reset', 'restore', 'validate', 'redact', 'ingest', 'dedupe'])
 
 function main() {
   const { positional, flags } = parseArgs(process.argv.slice(2))

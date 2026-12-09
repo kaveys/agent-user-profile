@@ -58,6 +58,8 @@ node bin/profile.mjs init
 node bin/profile.mjs declare --dim taste --fact "用户偏爱克制的深色界面" --confidence 0.9
 node bin/profile.mjs declare --dim constraints --fact "对外发布前必须彻底脱敏" --core
 node bin/profile.mjs declare --dim communication --fact "先给结论，再给证据"
+# 一次贴很多条：文件里一行一条，`#` 开头的行是注释
+node bin/profile.mjs declare --batch notes.txt
 node bin/profile.mjs build && node bin/profile.mjs show
 ```
 
@@ -118,7 +120,7 @@ node mcp/server.mjs
 用「先放下」（`node bin/profile.mjs retire`）。条目退出画像、不再进提示，记录和来源都还在，随时「恢复」；它和删除的区别是：删除是抹掉，先放下只是不用了。失效的条目在面板「备份与重置」页能一次全部恢复。
 
 **记的东西会过期吗？**
-会分两种。临时状态可以自己带保质期：`node bin/profile.mjs declare --ttl 7d`（或 `--expires 2026-12-31`），到期就退出画像，记录还留着。偏好类的东西不设硬期限，但久到没人再提起会慢慢变淡——不再自动带进对话，条目仍在，面板「备份与重置」页能看到多少条被淡化了。钉住的条目永不淡化。
+会分两种。临时状态可以自己带保质期：`node bin/profile.mjs declare --ttl 7d`（或 `--expires 2026-12-31`），到期就退出画像，记录还留着。过期的条目不会被丢掉：条目页最底下有一组「已过期」，过期几天一目了然，想留着就点「延长 30 天」，不想要就删掉。偏好类的东西不设硬期限，但久到没人再提起会慢慢变淡——不再自动带进对话，条目仍在，面板「备份与重置」页能看到多少条被淡化了。钉住的条目永不淡化。
 
 **随口一句会不会盖掉我明确要求过的事？**
 不会。两条说的是同一件事时，先比可信度：你明确说过的（1.0）不会被模型提炼的一句（0.6）顶掉，只会挂成「待确认」让你裁决。如果你就是想让新的盖掉旧的，`node bin/profile.mjs set conflicts.strategy newest` 可以退回老规矩。

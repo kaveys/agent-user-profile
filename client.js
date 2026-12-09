@@ -832,8 +832,54 @@ window.__ModuleLoader__.load({
                         },
                       }, dangerouslyArmed(item.id) ? '确认删除' : '删除'))
                     : h('span', { style: styles.meta }, '自动采集')))
-            )))
+            ))),
+          h(ExpiredGroup, { data, run, busy })
       )
+    }
+
+    /**
+     * 已过期组。
+     * 这些条目过了保质期：build 已经不收它们，所以条目表和待审表里都没有 ——
+     * 不单独列出来，它们就等于凭空消失了，用户既看不见也没法救。
+     */
+    function ExpiredGroup({ data, run, busy }) {
+      const expired = Array.isArray(data.expiredItems) ? data.expiredItems : []
+      if (expired.length === 0) return null
+
+      const rows = expired.map((row) => {
+        const cells = [
+          h('td', { key: 'dim', style: styles.td }, row.dimLabel ?? row.dim),
+          h('td', { key: 'text', style: styles.td }, h('span', { title: row.text }, row.text)),
+          h('td', { key: 'exp', style: styles.tdRight }, row.expiredDays === 0 ? '今天到期' : `${row.expiredDays} 天前到期`),
+          h('td', { key: 'ops', style: styles.tdRight },
+            h('span', { style: { ...styles.formRow, flexWrap: 'wrap', justifyContent: 'flex-end' } },
+              h('button', {
+                style: { ...styles.button, ...styles.buttonMini },
+                disabled: busy,
+                title: '再留 30 天，回到画像里',
+                onClick: () => run({ action: 'snooze', id: row.id, days: 30 }),
+              }, '延长 30 天'),
+              h('button', {
+                style: { ...styles.button, ...styles.buttonMini, ...styles.buttonDanger },
+                disabled: busy,
+                onClick: () => run({ action: 'forget', id: row.id }),
+              }, '删除'))),
+        ]
+        return h('tr', { key: row.id }, cells)
+      })
+
+      return h('div', { style: { marginTop: '18px' } }, [
+        h('div', { key: 'bar', style: styles.toolbar },
+          h('span', { style: styles.meta }, `已过期 ${expired.length} 条（不再参与画像，记录还在）`),
+          h('button', { style: styles.button, disabled: busy, onClick: () => run({ action: 'forgetExpired' }) }, '清掉全部')),
+        h('table', { key: 'table', style: styles.table },
+          h('thead', null, h('tr', null,
+            h('th', { style: styles.th }, '维度'),
+            h('th', { style: styles.th }, '内容'),
+            h('th', { style: styles.thRight }, '到期'),
+            h('th', { style: styles.thRight }, '操作'))),
+          h('tbody', null, rows)),
+      ])
     }
 
     // ---------------------------------------------------------------- 待审

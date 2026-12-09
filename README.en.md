@@ -88,6 +88,10 @@ A standard MCP server — any MCP client can read the same profile.
 
 **How do I add an entry without waiting for it to summarise?** Use the form at the top of the items tab (content, category, weight, expiry), or `node bin/profile.mjs declare --dim taste --fact "prefers restrained dark interfaces"`. The entry is stored with source "you said it".
 
+**Can I add many at once?** Yes: one point per line in a text file (`#` lines are comments), then `node bin/profile.mjs declare --batch notes.txt`. Each line goes through the same checks — too long is skipped, IDs and passwords are refused, near-duplicates merge — and the summary reports added / merged / skipped (skips are reported by line number only, never by echoing the text).
+
+**An entry disappeared from the list.** It probably outlived its expiry. Entries with an expiry leave the portrait when they lapse but are kept on disk; the bottom of the items tab has an "expired" group with "extend 30 days" and delete.
+
 **How do I know why a given turn carried these entries?** `node bin/profile.mjs explain --text "<what the user said>"` lists what was carried, what was blocked, and why each was blocked (over budget / irrelevant to this turn / belongs to another project). It runs the same `selectInjection` the injector uses, so the two cannot quote different numbers.
 
 **What if there is something it should know every single time?** **Pin** that entry. Pinned entries sit at the top of the injected block and skip the relevance filter — they are carried even into a turn about an unrelated compiler error. Pin from the row in the panel, or `node bin/profile.mjs pin --key <key>`.

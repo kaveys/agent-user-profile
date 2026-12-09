@@ -28,6 +28,8 @@
  *   T9  面板路由默认 fail-closed（静态断言）
  *   T10 MCP 拒绝以 -- 开头的参数值
  *   T11 面板通过真实 HTTP 新增一条声明，并原样返回 CLI 错误
+ *   T17 过期条目不进画像、面板能看见、snooze 能拉回来（v40）
+ *   T18 declare --batch 逐行入库、隐私行被拦、坏行不中断整批（v40）
  */
 import { execFileSync, spawn } from 'node:child_process'
 import { mkdtempSync, readFileSync, writeFileSync, existsSync, readdirSync, appendFileSync, rmSync, unlinkSync } from 'node:fs'
@@ -394,6 +396,69 @@ check('T10 MCP 拒绝以 -- 开头的参数值', /不能以 -- 开头/.test(mcpT
   } finally {
     rmSync(scopeHome, { recursive: true, force: true })
   }
+}
+
+// ---- T17 过期条目：不进画像、面板看得见、能续期（v40） ----
+{
+  cli(['declare', '--dim', 'habits', '--fact', 'T17 过期样例，两天前就该过期了', '--ttl', '1d'])
+  const decls = join(HOME, 'declarations.jsonl')
+  const rows = readFileSync(decls, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
+  const row = rows.find((item) => String(item.fact).includes('T17 过期样例'))
+  row.expiresAt = new Date(Date.now() - 2 * 86400000).toISOString()
+  writeFileSync(decls, `${rows.map((item) => JSON.stringify(item)).join('\n')}\n`, 'utf8')
+
+  cli(['build', '--all-scopes'])
+  const portrait = JSON.parse(read('profile.json'))
+  const texts = Object.values(portrait.dimensions ?? {}).flatMap((sec) => (sec.items ?? []).map((item) => item.text))
+  check('T17a 过期条目不再进画像', !texts.some((text) => String(text).includes('T17 过期样例')), `items=${texts.length}`)
+
+  const panel = JSON.parse(cli(['panel']))
+  const hit = (panel.expiredItems ?? []).find((item) => String(item.text).includes('T17 过期样例'))
+  check('T17b 面板列出过期条目并给天数', Boolean(hit) && hit.expiredDays >= 1, `${hit?.expiredDays ?? '-'} 天`)
+
+  cli(['snooze', '--id', row.id, '--days', '7'])
+  const after = JSON.parse(cli(['panel']))
+  const backIn = (after.items ?? []).some((item) => String(item.text).includes('T17 过期样例'))
+  const stillExpired = (after.expiredItems ?? []).some((item) => String(item.text).includes('T17 过期样例'))
+  check('T17c 续期后回到画像、不再算过期', backIn && !stillExpired, `items=${after.items.length} expired=${after.expiredItems.length}`)
+
+  const bad = cliFail(['snooze', '--id', row.id, '--days', '0'])
+  check('T17d 续期天数不合法时明确报错', bad.ok === false && /1\.\.3650/.test(bad.text), bad.text.slice(0, 40))
+
+  const notExpired = cliFail(['snooze', '--id', row.id, '--days', '7'])
+  check('T17e 对没过期的条目续期会被拒绝', notExpired.ok === false && /没有匹配的条目/.test(notExpired.text), notExpired.text.slice(0, 40))
+}
+
+// ---- T18 批量记：一行一条，坏行不中断整批（v40） ----
+{
+  const batch = join(HOME, 'batch.txt')
+  writeFileSync(batch, [
+    '# 注释行不算内容',
+    '习惯：每周日整理一次待办',
+    '能力：会写一点正则',
+    '- 弱项：容易被长会议拖住',
+    '证件号 110101199003071234 这种行必须被拦',
+  ].join('\n'), 'utf8')
+
+  const decls = join(HOME, 'declarations.jsonl')
+  const before = readFileSync(decls, 'utf8').trim().split('\n').filter((line) => line.length > 0).length
+  const out = cli(['declare', '--batch', batch])
+  const rows = readFileSync(decls, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
+
+  check('T18a 批量导入逐行入库（含列表符与冒号行）',
+    rows.some((row) => String(row.fact).includes('每周日整理一次待办'))
+    && rows.some((row) => String(row.fact).includes('容易被长会议拖住'))
+    && rows.some((row) => String(row.fact).includes('会写一点正则')),
+    `rows ${before}→${rows.length}`)
+
+  check('T18b 批量不会把隐私行写进库', !rows.some((row) => String(row.fact).includes('110101199003071234')))
+  check('T18c 汇总里报出新增与跳过', /新增 \d+ 条/.test(out) && /跳过 1 行/.test(out), out.trim().split('\n').pop().slice(0, 60))
+  check('T18e 跳过说明不回显被拦正文', !/110101199003071234/.test(out), out.includes('110101') ? '泄漏了证件号' : '只报行号与原因')
+
+  const empty = join(HOME, 'batch-empty.txt')
+  writeFileSync(empty, '# 只有注释\n\n', 'utf8')
+  const bad = cliFail(['declare', '--batch', empty])
+  check('T18d 空批次直接报错而不是静默成功', bad.ok === false && /没有可用的行/.test(bad.text), bad.text.slice(0, 30))
 }
 
 console.log('')
